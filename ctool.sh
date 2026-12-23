@@ -3,14 +3,14 @@
 #  CoffeeTool (ctool) — Cardano SPO 運用ツール
 #  Copyright (c) 2026 CoffeePool
 #  License: MIT
-#  Version: 1.7.2
+#  Version: 1.7.3
 #  cardano-cli 11.2.3.0 対応（cardano-node 11.1.3）
 # =============================================================================
 
 set -uo pipefail
 
 # --- バージョン ---------------------------------------------------------------
-TOOL_VERSION="1.7.2"
+TOOL_VERSION="1.7.3"
 
 # --- 言語設定 (i18n) ----------------------------------------------------------
 # 表示言語 ja|en。env の CTOOL_LANG で既定を指定、メニュー [L] で実行中に切替。
@@ -1037,33 +1037,74 @@ menu_kes_update() {
   _kes_step4_restart
 }
 
+# genesis ファイルの場所はガイドにより異なる（mainnet-byron-genesis.json / byron-genesis.json）
+_genesis_file() {
+  local f
+  for f in "${NODE_HOME}/${NODE_CONFIG:-mainnet}-$1-genesis.json" "${NODE_HOME}/$1-genesis.json"; do
+    [[ -f "$f" ]] && { echo "$f"; return 0; }
+  done
+  return 1
+}
+
+# kes-period-info を JSON だけ取り出して返す（失敗時は空）
+_kes_query() {
+  cardano-cli latest query kes-period-info \
+    --op-cert-file "$1" \
+    ${NETWORK} 2>/dev/null \
+    | sed -n '/^[[:space:]]*{/,$p' || true
+}
+
 _kes_check_schedule() {
   info "$(t "ブロック生成スケジュールを確認中..." "Checking block production schedule...")"
 
-  local db="${NODE_HOME}/cncli/cncli.db"
-  if [[ ! -f "$db" ]]; then
-    warn "$(t "cncli.db が見つかりません。スケジュール確認をスキップします。" "cncli.db not found; skipping schedule check.")"
+  # cncli.db は guild の構成では guild-db/cncli/ 配下
+  local db="" f
+  for f in "${NODE_HOME}/guild-db/cncli/cncli.db" "${NODE_HOME}/cncli/cncli.db"; do
+    [[ -f "$f" ]] && { db="$f"; break; }
+  done
+  local byron shelley pool_hex missing=""
+  byron=$(_genesis_file byron || true)
+  shelley=$(_genesis_file shelley || true)
+  pool_hex=$(tr -d '[:space:]' < "${NODE_HOME}/pool.id" 2>/dev/null || true)
+  [[ -z "$db" ]]                         && missing+=" cncli.db"
+  [[ -z "$byron" || -z "$shelley" ]]     && missing+=" genesis"
+  [[ ! "$pool_hex" =~ ^[0-9a-f]{56}$ ]]  && missing+=" pool.id(hex)"
+  [[ ! -f "${NODE_HOME}/vrf.skey" ]]     && missing+=" vrf.skey"
+
+  if [[ -n "$missing" ]]; then
+    warn "$(t "スケジュールを確認できません（見つからないもの:${missing}）。" "Cannot check the schedule (missing:${missing}).")"
+    info "$(t "gLiveView などで次のブロック予定が近くないことを確認してから続けてください。" "Check in gLiveView or similar that no block is due soon before continuing.")"
     confirm "$(t "このまま続けますか？" "Continue anyway?")" || return 1
     return 0
   fi
 
+  info "$(t "cncli leaderlog を実行中（数十秒かかることがあります）..." "Running cncli leaderlog (may take a few dozen seconds)...")"
   local schedule
   schedule=$(cncli leaderlog \
     --db "$db" \
-    --byron-genesis "${NODE_HOME}/byron-genesis.json" \
-    --shelley-genesis "${NODE_HOME}/shelley-genesis.json" \
-    --pool-id "$(cat ${NODE_HOME}/pool.id)" \
+    --byron-genesis "$byron" \
+    --shelley-genesis "$shelley" \
+    --pool-id "$pool_hex" \
     --pool-vrf-skey "${NODE_HOME}/vrf.skey" \
-    --ledger-set current 2>/dev/null || echo "")
+    --ledger-set current 2>/dev/null || true)
+
+  # 取得失敗を「予定なし」と取り違えないよう、結果の形を確かめる
+  if ! echo "$schedule" | jq -e '.assignedSlots | type == "array"' >/dev/null 2>&1; then
+    warn "$(t "スケジュールを取得できませんでした（cncli の同期が最新でない可能性があります）。" "Could not get the schedule (cncli may not be fully synced).")"
+    info "$(t "gLiveView などで次のブロック予定が近くないことを確認してから続けてください。" "Check in gLiveView or similar that no block is due soon before continuing.")"
+    confirm "$(t "このまま続けますか？" "Continue anyway?")" || return 1
+    return 0
+  fi
 
   local current_slot
-  current_slot=$(cardano-cli latest query tip ${NETWORK} 2>/dev/null | jq -r '.slot // "0"' 2>/dev/null || echo "0")
-  current_slot=${current_slot:-0}
+  current_slot=$(cardano-cli latest query tip ${NETWORK} 2>/dev/null | jq -r '.slot // 0' 2>/dev/null || echo 0)
+  [[ "$current_slot" =~ ^[0-9]+$ ]] || current_slot=0
 
   local next_slot
   next_slot=$(echo "$schedule" | jq -r \
     "[.assignedSlots[] | select(.slot > ${current_slot})] | sort_by(.slot) | .[0].slot // 0" \
     2>/dev/null || echo 0)
+  [[ "$next_slot" =~ ^[0-9]+$ ]] || next_slot=0
 
   if [[ "$next_slot" -gt 0 ]]; then
     local diff=$(( next_slot - current_slot ))
@@ -1078,14 +1119,14 @@ _kes_check_schedule() {
       confirm "$(t "実行しますか？" "Proceed?")" || return 1
     fi
   else
-    ok "$(t "現エポック内にスケジュールはありません" "No blocks scheduled this epoch")"
+    ok "$(t "現エポック内に、この先のブロック予定はありません" "No more blocks scheduled this epoch")"
     confirm "$(t "実行しますか？" "Proceed?")" || return 1
   fi
   return 0
 }
 
 _kes_step1_generate() {
-  section "$(t "STEP 1: KES キー生成＋オンチェーン情報取得" "STEP 1: Generate KES key + fetch on-chain info")"
+  section "$(t "STEP 1: BP で新しい KES キーを生成" "STEP 1: Generate a new KES key on the BP")"
 
   local ts
   ts=$(date +%Y%m%d_%H%M%S)
@@ -1109,170 +1150,223 @@ _kes_step1_generate() {
   info "$(t "STEP 4 の再起動までに予期せぬノード再起動が起きると forge が一時停止します。" "If the node restarts unexpectedly before STEP 4, forging will pause.")"
   info "$(t "問題時は kes-bk-${ts}.* / node-bk-${ts}.cert から復元できます。" "On trouble, restore from kes-bk-${ts}.* / node-bk-${ts}.cert.")"
 
-  local chain_counter=""
-  if [[ -f "${NODE_HOME}/node-bk-${ts}.cert" ]]; then
-    chain_counter=$(cardano-cli latest query kes-period-info \
-      --op-cert-file "${NODE_HOME}/node-bk-${ts}.cert" \
-      ${NETWORK} 2>/dev/null \
-      | sed -n '/^{/,$p' \
-      | jq -r '.qKesOnDiskOperationalCertificateNumber // empty')
+  # 新しいカウンター = チェーンが最後に見たカウンター（ノード状態）+ 1。
+  # 証明書ファイル側（OnDisk）+1 は、前回の更新後にまだブロックを作っていないと +2 になり拒否される。
+  local q="" state_counter="" disk_counter=""
+  [[ -f "${NODE_HOME}/node-bk-${ts}.cert" ]] && q=$(_kes_query "${NODE_HOME}/node-bk-${ts}.cert")
+  if [[ -n "$q" ]]; then
+    state_counter=$(echo "$q" | jq -r '.qKesNodeStateOperationalCertificateNumber // empty' 2>/dev/null || true)
+    disk_counter=$(echo "$q"  | jq -r '.qKesOnDiskOperationalCertificateNumber // empty' 2>/dev/null || true)
   fi
 
-  # カウンターは KES 更新で最も事故が多い箇所。
-  # クエリ失敗で空のまま +1 すると小さい番号で発行→チェーン拒否でブロック停止になる。
-  if [[ ! "$chain_counter" =~ ^[0-9]+$ ]]; then
-    err "$(t "オンチェーンの op-cert カウンターを取得できませんでした（取得値: '${chain_counter:-空}'）。" "Could not read the on-chain op-cert counter (got: '${chain_counter:-empty}').")"
+  local new_counter=""
+  if [[ "$state_counter" =~ ^[0-9]+$ ]]; then
+    new_counter=$(( state_counter + 1 ))
+  elif [[ -n "$q" ]] && echo "$q" | jq -e 'has("qKesNodeStateOperationalCertificateNumber") and .qKesNodeStateOperationalCertificateNumber == null' >/dev/null 2>&1; then
+    # まだ 1 ブロックも生成していないプール（13章と同じく 0 として扱う）
+    state_counter="$(t "なし（ブロック未生成）" "none (no blocks yet)")"
+    new_counter=1
+  else
+    err "$(t "オンチェーンの op-cert カウンターを取得できませんでした。" "Could not read the on-chain op-cert counter.")"
     warn "$(t "誤ったカウンターで証明書を発行するとブロック生成が停止します。" "Issuing a cert with the wrong counter will stop block production.")"
-    info "$(t "エアギャップの \$HOME/cold-keys/node.counter の値を直接確認してください。" "Check \$HOME/cold-keys/node.counter on the air-gap directly.")"
-    info "$(t "issue-op-cert は node.counter の値をそのまま証明書番号に使い、発行後に +1 します。" "issue-op-cert uses the node.counter value as the cert number, then increments it by 1.")"
+    info "$(t "正しい値は「最後にブロックを生成した証明書の番号 + 1」です。" "The correct value is the number of the cert your last block was made with, plus 1.")"
     confirm "$(t "カウンターを手動で確認できる場合のみ続行してください。続けますか？" "Continue only if you can verify the counter manually. Proceed?")" || return 1
-    # 手動入力（誤入力防止のため数値のみ受理）
     local manual=""
     while [[ ! "$manual" =~ ^[0-9]+$ ]]; do
       printf "  %s: " "$(t "新しいカウンター値（次に発行する証明書番号）を入力" "Enter the new counter value (next cert number)")"
       read -r manual
     done
-    local new_counter="$manual"
-    chain_counter="$(t "(手動)" "(manual)")"
-  else
-    local new_counter=$(( chain_counter + 1 ))
+    new_counter="$manual"
+    state_counter="$(t "(手動)" "(manual)")"
   fi
 
-  local current_slot
-  current_slot=$(cardano-cli latest query tip ${NETWORK} 2>/dev/null | jq -r '.slot // "0"' 2>/dev/null || echo "0")
-  current_slot=${current_slot:-0}
-  local slots_per_kes
-  slots_per_kes=$(jq -r '.slotsPerKESPeriod // "129600"' "${NODE_HOME}/shelley-genesis.json" 2>/dev/null || echo "129600")
-  slots_per_kes=${slots_per_kes:-129600}
+  local slots_per_kes current_slot
+  slots_per_kes=$(echo "$q" | jq -r '.qKesSlotsPerKesPeriod // empty' 2>/dev/null || true)
+  if [[ ! "$slots_per_kes" =~ ^[0-9]+$ ]]; then
+    local sg; sg=$(_genesis_file shelley || true)
+    slots_per_kes=$(jq -r '.slotsPerKESPeriod // empty' "$sg" 2>/dev/null || true)
+  fi
+  [[ "$slots_per_kes" =~ ^[0-9]+$ ]] || slots_per_kes=129600
+  current_slot=$(cardano-cli latest query tip ${NETWORK} 2>/dev/null | jq -r '.slot // 0' 2>/dev/null || echo 0)
+  if [[ ! "$current_slot" =~ ^[0-9]+$ ]] || [[ "$current_slot" -eq 0 ]]; then
+    err "$(t "現在のスロットを取得できませんでした。ノードの同期状態を確認してください。" "Could not get the current slot. Check that the node is synced.")"
+    return 1
+  fi
   local start_kes=$(( current_slot / slots_per_kes ))
 
-  local kes_vkey_hash kes_skey_hash
-  kes_vkey_hash=$(sha256sum "${NODE_HOME}/kes.vkey" | awk '{print $1}')
-  kes_skey_hash=$(sha256sum "${NODE_HOME}/kes.skey" | awk '{print $1}')
+  _KES_TS="$ts"
+  _KES_NEW_COUNTER="$new_counter"
+  _KES_START="$start_kes"
+  _KES_VK_HASH=$(sha256sum "${NODE_HOME}/kes.vkey" | awk '{print $1}')
+  _KES_SK_HASH=$(sha256sum "${NODE_HOME}/kes.skey" | awk '{print $1}')
 
   echo
-  echo -e "  $(t "オンチェーンカウンター" "On-chain counter") : ${chain_counter}"
-  echo -e "  $(t "新しいカウンター値   " "New counter value") : ${new_counter}"
-  echo -e "  startKesPeriod       : ${start_kes}"
-  echo
-  echo -e "  $(t "kes.vkey ハッシュ" "kes.vkey hash") : ${kes_vkey_hash}"
-  echo -e "  $(t "kes.skey ハッシュ" "kes.skey hash") : ${kes_skey_hash}"
+  echo -e "  $(t "チェーン上のカウンター    " "On-chain counter        ") : ${state_counter}"
+  [[ "$disk_counter" =~ ^[0-9]+$ ]] && \
+  echo -e "  $(t "今の node.cert の番号     " "Current node.cert number") : ${disk_counter}"
+  echo -e "  $(t "新しいカウンター値        " "New counter value       ") : ${FG_GREEN}${new_counter}${NC}"
+  echo -e "  startKesPeriod             : ${FG_GREEN}${start_kes}${NC}"
   echo -e "${SEP}"
+  info "$(t "この値は STEP 3 のエアギャップ用コマンドに入ります。" "These values go into the air-gap commands in STEP 3.")"
+  press_enter
+}
 
-  warn "$(t "発行前に \$HOME/cold-keys/node.counter の現在値を確認し、新カウンター(${new_counter})が妥当か照合してください。" "Before issuing, check the current \$HOME/cold-keys/node.counter and confirm the new counter (${new_counter}) is correct.")"
+_kes_step2_transfer() {
+  section "$(t "STEP 2: kes.vkey / kes.skey をエアギャップへ転送" "STEP 2: Transfer kes.vkey / kes.skey to the air-gap")"
+
+  echo -e "  $(t "BP の \${NODE_HOME} から USB に kes.vkey / kes.skey をコピーし、" "Copy kes.vkey / kes.skey from \${NODE_HOME} on the BP to USB,")"
+  echo -e "  $(t "エアギャップの \${NODE_HOME} に置いてください。" "and put them in \${NODE_HOME} on the air-gap.")"
+  echo -e "  ${FG_GRAY}$(t "（node.cert の発行に使うのは kes.vkey。kes.skey は分散バックアップ）" "(node.cert is issued from kes.vkey; kes.skey is a spare backup)")${NC}"
+  copyblock "$(t "エアギャップで実行（ハッシュ確認）" "Run on the air-gapped machine (hash check)")" \
+    "sha256sum \${NODE_HOME}/kes.vkey \${NODE_HOME}/kes.skey"
+  echo -e "  $(t "BP 側のハッシュ値（一致すれば OK）：" "BP-side hashes (must match):")"
+  echo -e "    kes.vkey : ${_KES_VK_HASH}"
+  echo -e "    kes.skey : ${_KES_SK_HASH}"
+  echo
+
+  press_enter "$(t "転送してハッシュが一致したら Enter を押してください" "Press Enter once transferred and the hashes match")"
+}
+
+_kes_step3_transfer_cert() {
+  section "$(t "STEP 3: エアギャップで node.cert を発行して BP へ転送" "STEP 3: Issue node.cert on the air-gap and transfer it to the BP")"
+
   copyblock "$(t "エアギャップで実行（コピペ用）" "Run on the air-gapped machine (copy-paste)")" \
     "$(t "# cold-keys ロック解除" "# unlock cold-keys")" \
     "chmod u+rwx \$HOME/cold-keys" \
     "" \
-    "$(t "# 現在のカウンターを確認（任意・照合用）" "# check the current counter (optional, for verification)")" \
-    "cat \$HOME/cold-keys/node.counter" \
-    "" \
     "cd \${NODE_HOME}" \
     "cardano-cli latest node new-counter \\" \
     "  --cold-verification-key-file \$HOME/cold-keys/node.vkey \\" \
-    "  --counter-value ${new_counter} \\" \
+    "  --counter-value ${_KES_NEW_COUNTER} \\" \
     "  --operational-certificate-issue-counter-file \\" \
     "    \$HOME/cold-keys/node.counter" \
+    "" \
+    "$(t "# カウンター確認（${_KES_NEW_COUNTER} と表示されれば OK）" "# check the counter (should show ${_KES_NEW_COUNTER})")" \
+    "cardano-cli latest text-view decode-cbor \\" \
+    "  --in-file \$HOME/cold-keys/node.counter | grep int | head -1" \
     "" \
     "cardano-cli latest node issue-op-cert \\" \
     "  --kes-verification-key-file \${NODE_HOME}/kes.vkey \\" \
     "  --cold-signing-key-file \$HOME/cold-keys/node.skey \\" \
     "  --operational-certificate-issue-counter \\" \
     "    \$HOME/cold-keys/node.counter \\" \
-    "  --kes-period ${start_kes} \\" \
+    "  --kes-period ${_KES_START} \\" \
     "  --out-file \${NODE_HOME}/node.cert" \
     "" \
     "$(t "# cold-keys 再ロック" "# re-lock cold-keys")" \
-    "chmod a-rwx \$HOME/cold-keys"
-
-  export _KES_VK_HASH="$kes_vkey_hash"
-  export _KES_SK_HASH="$kes_skey_hash"
-}
-
-_kes_step2_transfer() {
-  section "$(t "STEP 2: kes.vkey / kes.skey をエアギャップへ転送" "STEP 2: Transfer kes.vkey / kes.skey to the air-gap")"
-
-  echo -e "  $(t "BP から USB に kes.vkey / kes.skey をコピーして、エアギャップマシンに転送してください。" "Copy kes.vkey / kes.skey from the BP to USB and move them to the air-gapped machine.")"
-  echo
-  copyblock "$(t "エアギャップで実行（ハッシュ確認）" "Run on the air-gapped machine (hash check)")" \
-    "sha256sum \${NODE_HOME}/kes.vkey" \
-    "sha256sum \${NODE_HOME}/kes.skey"
-  echo -e "  ${FG_GRAY}$(t "BP 側のハッシュ値：" "BP-side hashes:")${NC}"
-  echo -e "  ${FG_GRAY}  kes.vkey : ${_KES_VK_HASH}${NC}"
-  echo -e "  ${FG_GRAY}  kes.skey : ${_KES_SK_HASH}${NC}"
+    "chmod a-rwx \$HOME/cold-keys" \
+    "" \
+    "$(t "# 転送前にハッシュを控える" "# note the hash before transferring")" \
+    "sha256sum \${NODE_HOME}/node.cert"
+  echo -e "  $(t "できた node.cert を USB で BP の \${NODE_HOME}/ にコピーしてください。" "Copy the new node.cert to \${NODE_HOME}/ on the BP via USB.")"
   echo
 
-  press_enter "$(t "kes ファイルの転送とハッシュ確認が完了したら Enter を押してください" "Press Enter once the kes files are transferred and the hashes match")"
-}
+  local old_hash="" cert_hash
+  [[ -f "${NODE_HOME}/node-bk-${_KES_TS}.cert" ]] && \
+    old_hash=$(sha256sum "${NODE_HOME}/node-bk-${_KES_TS}.cert" | awk '{print $1}')
 
-_kes_step3_transfer_cert() {
-  section "$(t "STEP 3: node.cert をエアギャップで生成して BP へ転送" "STEP 3: Generate node.cert on the air-gap and transfer it to the BP")"
+  while true; do
+    press_enter "$(t "node.cert を BP にコピーしたら Enter を押してください" "Press Enter once node.cert is copied to the BP")"
 
-  echo -e "  $(t "STEP 1 のコマンドをエアギャップで実行してください。" "Run the STEP 1 commands on the air-gapped machine.")"
-  echo -e "  $(t "生成した node.cert を USB 経由で BP（\${NODE_HOME}/）にコピーしてください。" "Copy the resulting node.cert to the BP (\${NODE_HOME}/) via USB.")"
-  echo
-
-  press_enter "$(t "node.cert の転送が完了したら Enter を押してください" "Press Enter once node.cert has been transferred")"
-
-  if [[ -f "${NODE_HOME}/node.cert" ]]; then
-    local cert_hash
-    cert_hash=$(sha256sum "${NODE_HOME}/node.cert" | awk '{print $1}')
-    echo
-    echo -e "  $(t "node.cert ハッシュ" "node.cert hash") : ${cert_hash}"
-    warn "$(t "エアギャップ側と同じ値であることを確認してください" "Confirm this matches the value on the air-gap")"
-    press_enter "$(t "確認できたら Enter を押してください" "Press Enter once confirmed")"
-  fi
+    if [[ ! -f "${NODE_HOME}/node.cert" ]]; then
+      err "$(t "\${NODE_HOME}/node.cert が見つかりません。" "\${NODE_HOME}/node.cert not found.")"
+    elif [[ -n "$old_hash" ]] && [[ "$(sha256sum "${NODE_HOME}/node.cert" | awk '{print $1}')" == "$old_hash" ]]; then
+      err "$(t "node.cert がまだ古いままです（更新前と同じファイル）。" "node.cert is still the old one (same as before the update).")"
+    else
+      # 再起動前に、新しい証明書の番号と開始期を確かめる
+      local q disk start
+      q=$(_kes_query "${NODE_HOME}/node.cert")
+      disk=$(echo "$q"  | jq -r '.qKesOnDiskOperationalCertificateNumber // empty' 2>/dev/null || true)
+      start=$(echo "$q" | jq -r '.qKesStartKesInterval // empty' 2>/dev/null || true)
+      cert_hash=$(sha256sum "${NODE_HOME}/node.cert" | awk '{print $1}')
+      echo
+      echo -e "  $(t "node.cert ハッシュ" "node.cert hash")   : ${cert_hash}"
+      echo -e "  $(t "証明書の番号      " "Cert number    ")   : ${disk:-?}  $(t "（期待値" "(expected") ${_KES_NEW_COUNTER})"
+      echo -e "  $(t "開始 KES 期       " "Start KES period")   : ${start:-?}  $(t "（期待値" "(expected") ${_KES_START})"
+      if [[ "$disk" == "$_KES_NEW_COUNTER" && "$start" == "$_KES_START" ]]; then
+        ok "$(t "新しい node.cert の内容は正しいです" "The new node.cert looks correct")"
+        warn "$(t "ハッシュがエアギャップ側と同じであることも確認してください" "Also confirm the hash matches the air-gap side")"
+        confirm "$(t "STEP 4（ノード再起動）に進みますか？" "Go to STEP 4 (restart the node)?")" && return 0
+        return 1
+      elif [[ -z "$q" ]]; then
+        warn "$(t "証明書の中身を確認できませんでした（ノードに問い合わせできません）。" "Could not inspect the cert (node query failed).")"
+        confirm "$(t "ハッシュがエアギャップ側と一致していれば進めます。STEP 4 に進みますか？" "If the hash matches the air-gap side you can go on. Go to STEP 4?")" && return 0
+        return 1
+      else
+        err "$(t "証明書の番号か開始期が期待値と違います。このまま再起動するとブロックを生成できません。" "The cert number or start period is wrong. Restarting with it would stop block production.")"
+      fi
+    fi
+    if ! confirm "$(t "エアギャップで作り直す／コピーし直してから、もう一度確認しますか？" "Redo it on the air-gap / copy again and re-check?")"; then
+      warn "$(t "中断しました。ノードは再起動していません。" "Aborted. The node has not been restarted.")"
+      info "$(t "元に戻すには kes-bk-${_KES_TS}.* と node-bk-${_KES_TS}.cert を kes.* / node.cert に戻してください。" "To roll back, copy kes-bk-${_KES_TS}.* and node-bk-${_KES_TS}.cert back to kes.* / node.cert.")"
+      press_enter
+      return 1
+    fi
+  done
 }
 
 _kes_step4_restart() {
   section "$(t "STEP 4: ノード再起動・KES 確認" "STEP 4: Restart node & verify KES")"
 
-  confirm "$(t "ノードを再起動しますか？" "Restart the node now?")" || return
+  local service_name="cardano-node.service"
+  if ! systemctl cat "$service_name" >/dev/null 2>&1; then
+    service_name=$(systemctl list-units --type=service --all --plain --no-legend 2>/dev/null \
+      | awk '{print $1}' | grep -m1 -i '^cardano-node' || true)
+    service_name=${service_name:-cardano-node.service}
+  fi
 
-  local service_name
-  service_name=$(systemctl list-units --type=service 2>/dev/null \
-    | grep -m1 -i cardano | awk '{print $1}')
-  service_name=${service_name:-cardano-node}
-
-  info "$(t "ノードを再起動中..." "Restarting the node...")"
-  if ! sudo systemctl restart "${service_name}" 2>/dev/null; then
+  info "$(t "ノードを再起動中（${service_name}）..." "Restarting the node (${service_name})...")"
+  if ! sudo systemctl restart "${service_name}"; then
     err "$(t "ノードの再起動に失敗しました。手動で再起動してください。" "Failed to restart the node. Please restart it manually.")"
     press_enter; return
   fi
 
-  info "$(t "KES 状態を確認中（30秒待機）..." "Checking KES status (waiting 30s)...")"
-  sleep 30
-
-  local kes_info
-  kes_info=$(cardano-cli latest query kes-period-info \
-    --op-cert-file "${NODE_HOME}/node.cert" \
-    ${NETWORK} 2>/dev/null \
-    | sed -n '/^{/,$p' || echo "")
+  # 起動直後は台帳の読み込み中で問い合わせに応答しない。応答するまで待つ（最大15分）。
+  info "$(t "ノードが応答するまで待っています（最大15分。Ctrl+C で中断可）..." "Waiting for the node to answer queries (up to 15 min; Ctrl+C to stop)...")"
+  local kes_info="" waited=0
+  while (( waited < 900 )); do
+    sleep 15; waited=$(( waited + 15 ))
+    if ! systemctl is-active --quiet "${service_name}"; then
+      err "$(t "ノードが停止しています（${service_name}）。ログを確認してください: journalctl -u ${service_name} -n 50" "The node is not running (${service_name}). Check: journalctl -u ${service_name} -n 50")"
+      press_enter; return
+    fi
+    kes_info=$(_kes_query "${NODE_HOME}/node.cert")
+    [[ -n "$kes_info" ]] && break
+    printf "  %s\r" "$(t "待機中… ${waited}秒" "waiting… ${waited}s")"
+  done
+  echo
 
   local kes_healthy=false
   if [[ -n "$kes_info" ]]; then
     local kes_interval_ok disk_counter state_counter
-    kes_interval_ok=$(echo "$kes_info" | jq -r \
-      '.qKesEndKesInterval > .qKesCurrentKesPeriod')
+    kes_interval_ok=$(echo "$kes_info" | jq -r '.qKesEndKesInterval > .qKesCurrentKesPeriod')
     disk_counter=$(echo "$kes_info"  | jq -r '.qKesOnDiskOperationalCertificateNumber // "?"')
     state_counter=$(echo "$kes_info" | jq -r '.qKesNodeStateOperationalCertificateNumber // "?"')
 
     echo
     info "$(t "KES 期間が有効      " "KES interval valid ") : ${kes_interval_ok}"
-    info "$(t "ディスク上カウンター" "On-disk counter    ") : ${disk_counter}"
-    info "$(t "ノード状態カウンター" "Node-state counter ") : ${state_counter}"
+    info "$(t "証明書の番号        " "Cert number        ") : ${disk_counter}"
+    info "$(t "チェーン上のカウンター" "On-chain counter   ") : ${state_counter}"
 
-    # 新 cert のカウンターは旧チェーン状態より 1 大きいのが正常
-    if [[ "$kes_interval_ok" == "true" ]] \
-       && [[ "$disk_counter" =~ ^[0-9]+$ ]] && [[ "$state_counter" =~ ^[0-9]+$ ]] \
-       && [[ "$disk_counter" -ge "$state_counter" ]]; then
+    # 証明書の番号は「チェーン上の値」か「その +1」でなければ拒否される
+    local counter_ok=false
+    if [[ "$disk_counter" =~ ^[0-9]+$ ]]; then
+      if [[ "$state_counter" =~ ^[0-9]+$ ]]; then
+        (( disk_counter == state_counter || disk_counter == state_counter + 1 )) && counter_ok=true
+      else
+        counter_ok=true   # ブロック未生成のプール
+      fi
+    fi
+
+    if [[ "$kes_interval_ok" == "true" && "$counter_ok" == "true" ]]; then
       kes_healthy=true
       ok "$(t "KES 状態は正常です（期間有効・カウンター整合）" "KES status is healthy (interval valid, counters consistent)")"
     else
-      err "$(t "KES 状態に問題がある可能性があります。設定を確認してください。" "KES status may be wrong. Please check your setup.")"
+      err "$(t "KES 状態に問題があります。上の値を確認してください。" "KES status looks wrong. Check the values above.")"
     fi
   else
-    err "$(t "再起動後の KES 情報を取得できませんでした。ノードのログを確認してください。" "Could not fetch KES info after restart. Check the node logs.")"
+    warn "$(t "15分待ってもノードが応答しませんでした（台帳の読み込みが長引いている可能性があります）。" "The node did not answer within 15 minutes (it may still be loading the ledger).")"
+    info "$(t "しばらくしてから [2] プール設定の確認 で KES の状態を確認してください。" "Check the KES status later with [2] Check pool config.")"
   fi
 
   echo

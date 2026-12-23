@@ -224,44 +224,36 @@ menu_select() {
                │
                ├─ [3] KES の更新をする
                │     │
-               │     │  ── STEP 1: 状態確認（BP・自動）──
-               │     ├─ KES 残日数・更新回数を表示
-               │     ├─ 更新しますか？ [y/N]
-               │     │     └─ y → ブロック生成スケジュール確認
-               │     │             ├─ ✅ 次のブロック生成まで1時間以上あります → 実行しますか？ [y/N]
-               │     │             └─ ⚠️  1時間以内にブロック生成があります → それでも実行しますか？ [y/N]
+               │     ├─ KES 残日数・更新回数・有効期限を表示 → 更新しますか？ [y/N]
+               │     ├─ ブロック生成スケジュール確認（cncli leaderlog）
+               │     │     ├─ ✅ 次のブロックまで1時間以上 → 実行しますか？ [y/N]
+               │     │     ├─ ⚠️  1時間以内にブロック生成あり → それでも実行しますか？ [y/N]
+               │     │     └─ ⚠️  確認できない（cncli.db 等が無い／取得失敗）→ 続けますか？ [y/N]
                │     │
-               │     │  ── STEP 2: KES キー生成（BP・自動）──
-               │     ├─ kes.vkey / kes.skey をバックアップ、node.cert をバックアップ
-               │     ├─ 新規 kes.vkey / kes.skey を生成
+               │     │  ── STEP 1: BP で新しい KES キーを生成（自動）──
+               │     ├─ kes.* / node.cert をバックアップ（*-bk-日時）→ 新規 kes.vkey / kes.skey を生成
+               │     ├─ 新カウンター = チェーン上のカウンター（NodeState）+ 1 を算出（未生成プールは 1）
+               │     ├─ startKesPeriod を算出 → 値を表示して Enter
                │     │
-               │     │  ── STEP 3: エアギャップへ転送（手動）──
-               │     ├─ kes.vkey / kes.skey の sha256sum を表示（コピペ範囲付き）
-               │     ├─ 「USB に kes.vkey / kes.skey をコピーしてエアギャップへ転送してください」
-               │     ├─ エアギャップ側でのコマンドを表示（コピペ用）
-               │     └─ 転送・ハッシュ確認が完了したら Enter
-               │
-               │     │  ── STEP 4: オンチェーン情報取得（BP・自動）──
-               │     ├─ オンチェーンカウンター取得・表示（lastBlockCnt）
-               │     ├─ startKesPeriod 算出・表示
+               │     │  ── STEP 2: kes.vkey / kes.skey をエアギャップへ転送（手動）──
+               │     ├─ エアギャップ用のハッシュ確認コマンドと BP 側のハッシュを表示
+               │     ├─ 転送してハッシュが一致したら Enter
                │     │
-               │     │  ── STEP 5: エアギャップで node.cert 生成（手動）──
-               │     ├─ エアギャップで実行するコマンドをボックス表示（コピペ用）
-               │     │     ├─ cold-keys ロック解除
-               │     │     ├─ カウンターファイル更新（cnt_No = lastBlockCnt + 1）
-               │     │     ├─ node.cert 生成（startKesPeriod を使用）
-               │     │     └─ cold-keys 再ロック
-               │     ├─ 「node.cert を USB 経由で BP に転送してください」
-               │     └─ 転送完了したら Enter
-               │
-               │     │  ── STEP 6: ハッシュ確認・ノード再起動（BP・自動）──
-               │     ├─ node.cert の sha256sum を表示
-               │     ├─ 「エアギャップ側と同じ値か確認してください」→ Enter
-               │     ├─ ノードを再起動（自動）
-               │     ├─ KES 状態を確認・表示
-               │     │     ├─ ✅ 正常に更新されました
-               │     │     └─ ❌ エラー → バックアップから復元しますか？ [y/N]
-               │     └─ バックアップファイルを削除しますか？ [y/N]
+               │     │  ── STEP 3: エアギャップで node.cert を発行して BP へ転送（手動）──
+               │     ├─ エアギャップ用コマンドを表示（実数値入り・コピペ用）
+               │     │     ├─ cold-keys ロック解除 → new-counter → カウンター確認
+               │     │     ├─ issue-op-cert（startKesPeriod）→ cold-keys 再ロック → sha256sum
+               │     ├─ node.cert を BP にコピーしたら Enter
+               │     ├─ BP 側で確認：古いままでないか／証明書番号・開始期が期待値どおりか
+               │     │     ├─ ✅ 正しい → STEP 4 に進みますか？ [y/N]
+               │     │     └─ ❌ 違う → 作り直して再確認 [y/N]（N なら中断・ノードは再起動しない）
+               │     │
+               │     │  ── STEP 4: ノード再起動・KES 確認（自動）──
+               │     ├─ cardano-node を再起動
+               │     ├─ ノードが応答するまで待つ（15秒ごと・最大15分。停止したら即エラー）
+               │     ├─ KES 期間が有効か／証明書番号がチェーン上の値か +1 か を判定
+               │     │     ├─ ✅ 正常 → バックアップを削除しますか？ [y/N]（次のブロック確認までは保持推奨）
+               │     │     └─ ❌ 異常／応答なし → バックアップを保持
                │
                ├─ [4] プール情報を更新する（統合フロー）
                │     ├─ 現在のプール設定を表示
@@ -340,132 +332,60 @@ menu_select() {
 - `[確認]` … ユーザーが目視確認して Enter
 
 ```
-[ctool]        KES 残日数・更新回数を表示
-               ┌─────────────────────────────────────┐
-               │  KES 残日数  : 23日                  │
-               │  更新回数    : 3 / 62               │
-               │  次回期限    : 2026-05-20 頃         │
-               └─────────────────────────────────────┘
+[ctool]        KES 残日数・更新回数・有効期限を表示
                更新しますか？ [y/N]
 
-[ユーザー]     y を入力
+[ctool]        ブロック生成スケジュールを確認中...（cncli leaderlog）
+               ✅ 次のブロック生成まで 4時間32分 あります → 実行しますか？ [y/N]
+               （1時間以内なら警告。cncli.db 等が無い／取得失敗なら「確認できません」と表示）
 
-[ctool]        ブロック生成スケジュールを確認中...
-               ✅ 次のブロック生成まで 4時間32分 あります
-               実行しますか？ [y/N]
-               （⚠️  1時間以内の場合は警告を表示）
+━━ STEP 1: BP で新しい KES キーを生成 ━━━━━━━━━━━━━━━━━━
 
-[ユーザー]     y を入力
-
-━━ STEP 1: KES キー生成＋オンチェーン情報取得（BP）━━━━
-
-[ctool]        kes.vkey / kes.skey / node.cert をバックアップ
+[ctool]        kes.vkey / kes.skey / node.cert をバックアップ（*-bk-日時）
                新規 kes.vkey / kes.skey を生成
-               オンチェーンカウンターを取得
+               チェーン上のカウンターを取得 → 新しいカウンター値 = +1
                startKesPeriod を算出
-               ✅ 完了
 
-               ┌─────────────────────────────────────┐
-               │  オンチェーンカウンター : 3          │
-               │  新しいカウンター値    : 4           │
-               │  startKesPeriod       : 572          │
-               ├─────────────────────────────────────┤
-               │  kes.vkey ハッシュ : a1b2c3d4...    │
-               │  kes.skey ハッシュ : e5f6a7b8...    │
-               └─────────────────────────────────────┘
+               チェーン上のカウンター     : 3
+               今の node.cert の番号      : 3
+               新しいカウンター値         : 4
+               startKesPeriod             : 572
+[確認]         Enter
 
-               ┌──── エアギャップで実行（コピペ用）─────┐
-               │  # cold-keys ロック解除               │
-               │  chmod u+rwx $HOME/cold-keys           │
-               │                                        │
-               │  cd $NODE_HOME                         │
-               │  cardano-cli latest node new-counter \ │
-               │    --cold-verification-key-file \      │
-               │      $HOME/cold-keys/node.vkey \       │
-               │    --counter-value 4 \                 │  ← 実数値
-               │    --operational-certificate-issue-    │
-               │      counter-file \                    │
-               │      $HOME/cold-keys/node.counter      │
-               │                                        │
-               │  cardano-cli latest node issue-op-cert\│
-               │    --kes-verification-key-file \       │
-               │      $NODE_HOME/kes.vkey \             │
-               │    --cold-signing-key-file \           │
-               │      $HOME/cold-keys/node.skey \       │
-               │    --operational-certificate-issue-    │
-               │      counter \                         │
-               │      $HOME/cold-keys/node.counter \    │
-               │    --kes-period 572 \                  │  ← 実数値
-               │    --out-file $NODE_HOME/node.cert     │
-               │                                        │
-               │  # cold-keys 再ロック                  │
-               │  chmod a-rwx $HOME/cold-keys           │
-               └────────────────────────────────────────┘
-
-━━ STEP 2: エアギャップへ転送（USB）━━━━━━━━━━━━━━━━
-
-[ctool]        BP 側での USB コピーコマンドを表示（コピペ用）
-               ┌──── BP で実行 ──────────────────────────┐
-               │  sudo mount /dev/sdb1 /mnt             │
-               │  cp $NODE_HOME/kes.vkey /mnt/          │
-               │  cp $NODE_HOME/kes.skey /mnt/          │
-               │  sudo umount /mnt                      │
-               └────────────────────────────────────────┘
+━━ STEP 2: kes.vkey / kes.skey をエアギャップへ転送 ━━━━━━━━
 
 [BP手動]       USB に kes.vkey / kes.skey をコピー
-               USB をエアギャップマシンに挿す
+[エアギャップ手動] $NODE_HOME に置き、表示されたコマンドでハッシュを確認
+               sha256sum $NODE_HOME/kes.vkey $NODE_HOME/kes.skey
+[確認]         BP 側のハッシュと一致したら Enter
 
-[ctool]        エアギャップ側でのコマンドを表示（コピペ用）
-               ┌──── エアギャップで実行 ─────────────────┐
-               │  sudo mount /dev/sdb1 /mnt             │
-               │  cp /mnt/kes.vkey $NODE_HOME/          │
-               │  cp /mnt/kes.skey $NODE_HOME/          │
-               │  sudo umount /mnt                      │
-               │                                        │
-               │  # ハッシュ確認（BP の値と照合）        │
-               │  sha256sum $NODE_HOME/kes.vkey          │
-               │  sha256sum $NODE_HOME/kes.skey          │
-               └────────────────────────────────────────┘
+━━ STEP 3: エアギャップで node.cert を発行して BP へ転送 ━━━━
 
-[エアギャップ手動] コマンドを実行・ハッシュを BP の値と目視確認
+[ctool]        エアギャップ用コマンドを表示（実数値入り・コピペ用）
+               chmod u+rwx $HOME/cold-keys
+               cd $NODE_HOME
+               cardano-cli latest node new-counter ... --counter-value 4 ...
+               cardano-cli latest text-view decode-cbor ...   ← 4 と表示されれば OK
+               cardano-cli latest node issue-op-cert ... --kes-period 572 ...
+               chmod a-rwx $HOME/cold-keys
+               sha256sum $NODE_HOME/node.cert
 
-[確認]         ハッシュが一致したら Enter
+[エアギャップ手動] コマンドを実行
+[BP手動]       USB で node.cert を BP の $NODE_HOME にコピー
+[確認]         Enter
 
-━━ STEP 3: エアギャップで node.cert 生成━━━━━━━━━━━━
+[ctool]        node.cert を確認（再起動の前に）
+               ・更新前と同じファイルなら「まだ古いまま」→ 再確認
+               ・証明書の番号 4／開始 KES 期 572 が期待値どおりか
+               ✅ 正しい → ハッシュがエアギャップ側と同じか確認 → STEP 4 に進みますか？ [y/N]
 
-[エアギャップ手動] STEP 1 で表示されたコマンド（実数値入り）をコピペして実行
+━━ STEP 4: ノード再起動・KES 確認 ━━━━━━━━━━━━━━━━━━━━━
 
-━━ STEP 4: BP へ転送（USB）━━━━━━━━━━━━━━━━━━━━━━
-
-[ctool]        エアギャップ・BP 両側の USB コマンドを表示（コピペ用）
-
-[エアギャップ手動] node.cert を USB にコピー
-               USB を BP に挿す
-
-[BP手動]       USB から node.cert をコピー
-
-[確認]         転送完了したら Enter
-
-━━ STEP 5: ハッシュ確認（BP）━━━━━━━━━━━━━━━━━━━
-
-[ctool]        node.cert の sha256sum を表示
-               ┌──── node.cert のハッシュ（コピー用）───┐
-               │  c9d8e7f6...                          │
-               └────────────────────────────────────────┘
-               エアギャップ側と同じ値であることを確認してください
-               確認できたら Enter
-
-[確認]         ハッシュを目視確認して Enter
-
-━━ STEP 6: ノード再起動・確認（BP）━━━━━━━━━━━━━━
-
-[ctool]        ノードを再起動
-               KES 状態を確認...
-               ✅ KES 更新が正常に完了しました
-
-               バックアップファイル（kes-bk.* / node-bk.cert）を削除しますか？ [y/N]
-
-[ユーザー]     y を入力 → 削除完了
+[ctool]        cardano-node を再起動
+               ノードが応答するまで待つ（台帳の読み込み中は応答しないため。最大15分）
+               KES 期間が有効／証明書番号 = チェーン上の値 か +1 → ✅ 正常
+               ※ 実際に forge できるかの確定は次のブロック生成時
+               バックアップを削除しますか？ [y/N]（次のブロック確認までは保持推奨）
 ```
 
 ---
