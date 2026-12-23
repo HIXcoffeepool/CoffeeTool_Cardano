@@ -3,14 +3,14 @@
 #  CoffeeTool (ctool) — Cardano SPO 運用ツール
 #  Copyright (c) 2026 CoffeePool
 #  License: MIT
-#  Version: 1.7.3
+#  Version: 1.7.4
 #  cardano-cli 11.2.3.0 対応（cardano-node 11.1.3）
 # =============================================================================
 
 set -uo pipefail
 
 # --- バージョン ---------------------------------------------------------------
-TOOL_VERSION="1.7.3"
+TOOL_VERSION="1.7.4"
 
 # --- 言語設定 (i18n) ----------------------------------------------------------
 # 表示言語 ja|en。env の CTOOL_LANG で既定を指定、メニュー [L] で実行中に切替。
@@ -251,6 +251,33 @@ show_airgap_sign_node() {
     "{ echo \"cat > ${ob} << EOF\"; cat ${ob}; echo; echo EOF; }"
 }
 
+# --- エアギャップ署名 CLI 表示（node.skey + payment.skey + stake.skey）-------
+# プール登録・更新の証明書は、コールド鍵とオーナー（stake.skey）の署名も必要
+show_airgap_sign_pool() {
+  local txfile="${1:-tx.raw}"
+  local outfile="${2:-tx.signed}"
+  local tb="${txfile##*/}" ob="${outfile##*/}"
+  copyblock "$(t "エアギャップで実行（コピペ用）" "Run on the air-gapped machine (copy-paste)")" \
+    "$(t "# cold-keys ロック解除" "# unlock cold-keys")" \
+    "chmod u+rwx \$HOME/cold-keys" \
+    "chmod 400 \$HOME/cold-keys/payment.skey \$HOME/cold-keys/stake.skey" \
+    "" \
+    "cardano-cli latest transaction sign \\" \
+    "  --tx-body-file ${tb} \\" \
+    "  --signing-key-file \$HOME/cold-keys/payment.skey \\" \
+    "  --signing-key-file \$HOME/cold-keys/node.skey \\" \
+    "  --signing-key-file \$HOME/cold-keys/stake.skey \\" \
+    "  --mainnet \\" \
+    "  --out-file ${ob}" \
+    "" \
+    "$(t "# cold-keys 再ロック" "# re-lock cold-keys")" \
+    "chmod 000 \$HOME/cold-keys/payment.skey \$HOME/cold-keys/stake.skey" \
+    "chmod a-rwx \$HOME/cold-keys" \
+    "" \
+    "$(t "# 署名済みファイルを BP 貼り付け用のヒアドキュメント形式で表示" "# print the signed file as a heredoc to paste on the BP")" \
+    "{ echo \"cat > ${ob} << EOF\"; cat ${ob}; echo; echo EOF; }"
+}
+
 # --- 確認プロンプト（y/N）-----------------------------------------------------
 confirm() {
   local msg="${1:-$(t "実行しますか？" "Proceed?")}"
@@ -314,14 +341,24 @@ get_payment_balance() {
 }
 
 get_reward_balance() {
-  cardano-cli latest query stake-address-info \
-    --address "$(cat "${NODE_HOME}/stake.addr")" \
+  # 取得できないとき（ノード未同期・stake アドレス未登録など）は空を返す
+  local v
+  v=$(cardano-cli latest query stake-address-info \
+    --address "$(cat "${NODE_HOME}/stake.addr" 2>/dev/null)" \
     ${NETWORK} 2>/dev/null \
-    | jq -r '.[0].rewardAccountBalance // 0'
+    | jq -r '.[0].rewardAccountBalance // empty' 2>/dev/null)
+  [[ "$v" =~ ^[0-9]+$ ]] && echo "$v"
 }
 
 lovelace_to_ada() { awk "BEGIN { printf \"%.6f\", $1/1000000 }"; }
-ada_to_lovelace() { awk "BEGIN { printf \"%d\", $1*1000000 }"; }
+# ADA（小数 6 桁まで）→ lovelace。不正な入力は rc=1（awk の %d は環境により 2^31 で頭打ちになるため bash で計算）
+ada_to_lovelace() {
+  local i f
+  [[ "$1" =~ ^([0-9]+)(\.([0-9]{1,6}))?$ ]] || return 1
+  i="${BASH_REMATCH[1]}"; f="${BASH_REMATCH[3]}"
+  f=$(printf '%-6s' "$f"); f="${f// /0}"
+  echo $(( 10#$i * 1000000 + 10#$f ))
+}
 format_ada()      { awk "BEGIN { printf \"%'.3f\", $1/1000000 }"; }
 
 # cardano-cli 11.x: calculate-min-fee が JSON {"fee": N} を返す場合に対応
@@ -331,16 +368,11 @@ format_ada()      { awk "BEGIN { printf \"%'.3f\", $1/1000000 }"; }
 FEE_BUFFER=20000
 
 parse_fee() {
-  local raw="$1"
-  local v
+  local raw="$1" v
   v=$(echo "$raw" | jq -r '.fee // empty' 2>/dev/null)
-  if [[ -n "$v" && "$v" =~ ^[0-9]+$ ]]; then
-    echo $(( v + FEE_BUFFER ))
-  else
-    local n
-    n=$(echo "$raw" | awk '{print $1}')
-    echo $(( n + FEE_BUFFER ))
-  fi
+  [[ "$v" =~ ^[0-9]+$ ]] || v=$(echo "$raw" | awk '{print $1}')
+  [[ "$v" =~ ^[0-9]+$ ]] || return 1   # 見積りに失敗（以前は 0+バッファで進んでいた）
+  echo $(( v + FEE_BUFFER ))
 }
 
 # tx_in 文字列から --tx-in の実数をカウント
@@ -366,30 +398,14 @@ get_ttl() {
 }
 
 get_pool_info() {
-  # bech32 ID を優先取得（pool1... 形式が必要）
+  # Koios の pool_info（bech32 の ID が必要。hex しかなければ変換する）
   local pool_id=""
-
-  # 1. pool.id-bech32 を試す
-  if [[ -f "${NODE_HOME}/pool.id-bech32" ]]; then
-    pool_id=$(cat "${NODE_HOME}/pool.id-bech32" 2>/dev/null || echo "")
-  fi
-
-  # 2. pool.id が bech32 形式なら使う
-  if [[ -z "$pool_id" || "$pool_id" != pool1* ]]; then
-    local raw_id
-    raw_id=$(cat "${NODE_HOME}/pool.id" 2>/dev/null || echo "")
-    if [[ "$raw_id" == pool1* ]]; then
-      pool_id="$raw_id"
-    fi
-  fi
-
-  # 3. hex 形式しかない場合は cardano-cli で変換
-  if [[ -z "$pool_id" || "$pool_id" != pool1* ]]; then
+  pool_id=$(_pool_id_bech32 2>/dev/null || echo "")
+  if [[ -z "$pool_id" ]]; then
     pool_id=$(cardano-cli latest stake-pool id \
       --cold-verification-key-file "${NODE_HOME}/cold.vkey" \
       --output-format bech32 2>/dev/null || echo "")
   fi
-
   [[ -z "$pool_id" ]] && { echo ""; return; }
 
   curl -s "https://api.koios.rest/api/v1/pool_info" \
@@ -409,6 +425,124 @@ resolve_handle() {
   local handle="${1#\$}"
   curl -s "https://api.handle.me/${handle}" 2>/dev/null \
     | jq -r '.resolved_addresses.ada // empty'
+}
+
+# =============================================================================
+#  共通部品（v1.7.4）
+# =============================================================================
+
+# --- bech32 <-> hex（プール ID・委任先の照合用。python3 を使う）--------------
+# _b32 dec <bech32|hex>   → hex（bech32 はチェックサムも検証。不正なら rc=1）
+# _b32 enc <hrp> <hex>    → bech32
+_b32() {
+  python3 -I - "$@" 2>/dev/null << 'PY'
+import sys
+C = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+def cb(data, f, t, pad):
+    acc = bits = 0; out = []
+    for v in data:
+        acc = (acc << f) | v; bits += f
+        while bits >= t:
+            bits -= t; out.append((acc >> bits) & ((1 << t) - 1))
+    if pad and bits: out.append((acc << (t - bits)) & ((1 << t) - 1))
+    return out
+def pm(v):
+    G = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]; c = 1
+    for x in v:
+        b = c >> 25; c = ((c & 0x1ffffff) << 5) ^ x
+        for i in range(5):
+            if (b >> i) & 1: c ^= G[i]
+    return c
+def hx(h): return [ord(x) >> 5 for x in h] + [0] + [ord(x) & 31 for x in h]
+a = sys.argv[1:]
+if a[0] == "dec":
+    s = a[1].strip().lower()
+    if s and all(c in "0123456789abcdef" for c in s):
+        print(s); sys.exit()
+    p = s.rfind("1")
+    if p < 1: sys.exit(1)
+    d = [C.find(c) for c in s[p + 1:]]
+    if -1 in d or len(d) < 6 or pm(hx(s[:p]) + d) != 1: sys.exit(1)
+    print(bytes(cb(d[:-6], 5, 8, False)).hex())
+else:
+    hrp = a[1]; d = cb(bytes.fromhex(a[2].strip()), 8, 5, True)
+    k = pm(hx(hrp) + d + [0] * 6) ^ 1
+    print(hrp + "1" + "".join(C[x] for x in d + [(k >> 5 * (5 - i)) & 31 for i in range(6)]))
+PY
+}
+
+# --- プール ID（pool.id / pool.id-bech32 のどちらの形式でも可）---------------
+_pool_id_hex() {
+  local f raw="" h
+  for f in pool.id pool.id-bech32; do
+    [[ -f "${NODE_HOME}/${f}" ]] || continue
+    raw=$(tr -d '[:space:]' < "${NODE_HOME}/${f}")
+    [[ -n "$raw" ]] && break
+  done
+  [[ -z "$raw" ]] && return 1
+  h=$(_b32 dec "$raw") || return 1
+  [[ "$h" =~ ^[0-9a-f]{56}$ ]] || return 1
+  echo "$h"
+}
+_pool_id_bech32() { local h; h=$(_pool_id_hex) || return 1; _b32 enc pool "$h"; }
+
+# --- ノードから自プールの登録内容を取得（Koios に頼らない）-------------------
+_pool_state() {
+  local id; id=$(_pool_id_hex) || return 1
+  cardano-cli latest query pool-state --stake-pool-id "$id" ${NETWORK} 2>/dev/null
+}
+# 現在有効な登録値（poolParams）から 1 項目を取り出す。cli の版でキー名が違うため 2 つ試す
+_pool_state_get() {   # stdin=pool-state の JSON, $1/$2=キー名（例: spsVrf vrf）
+  jq -r --arg a "$1" --arg b "$2" \
+    '[.[]? | (.poolParams // .) | objects | (.[$a] // .[$b]) | select(. != null)] | first // empty' 2>/dev/null
+}
+
+# --- 誓約額（lovelace）。ノード → Koios の順。取れなければ空 ------------------
+_current_pledge() {
+  local p
+  p=$(_pool_state | _pool_state_get spsPledge pledge)
+  [[ "$p" =~ ^[0-9]+$ ]] || p=$(get_pool_info | jq -r '.pledge // empty' 2>/dev/null)
+  [[ "$p" =~ ^[0-9]+$ ]] && echo "$p"
+}
+
+# --- 送金先アドレスの検証（mainnet の addr1…・bech32 のチェックサムまで確認）--
+valid_addr() {
+  [[ "$1" =~ ^addr1[02-9ac-hj-np-z]{50,}$ ]] || return 1
+  _b32 dec "$1" >/dev/null
+}
+
+# --- 新しい tx を始める前に、前回の tx ファイルを消す ------------------------
+reset_tx_files() {
+  rm -f "${NODE_HOME}/tx.raw" "${NODE_HOME}/tx.signed" "${NODE_HOME}/tx.draft"
+}
+
+# --- tx.raw を作る。失敗したらエラーを表示して 1 を返す ----------------------
+# 古い tx.raw を先に消すので、作成に失敗したときに前回の tx が表示・署名されることはない。
+build_tx_raw() {
+  local out="${NODE_HOME}/tx.raw" e
+  rm -f "$out"
+  e=$(cardano-cli latest transaction build-raw "$@" --out-file "$out" 2>&1)
+  if [[ ! -s "$out" ]]; then
+    err "$(t "tx.raw の作成に失敗しました。" "Failed to build tx.raw.")"
+    [[ -n "$e" ]] && echo -e "  ${FG_GRAY}${e}${NC}"
+    return 1
+  fi
+}
+
+# --- 手数料の見積り（draft を作って calculate-min-fee）。失敗なら rc=1 --------
+# $1=witness 数, $2=出力数, 以降=build-raw に渡す引数（--out-file は不要）
+estimate_fee() {
+  local wit="$1" outs="$2"; shift 2
+  local draft="${NODE_HOME}/tx.draft" raw n
+  rm -f "$draft"
+  cardano-cli latest transaction build-raw "$@" \
+    --invalid-hereafter 0 --fee 0 --out-file "$draft" 2>/dev/null || return 1
+  n=$(count_tx_ins "$*")
+  raw=$(cardano-cli latest transaction calculate-min-fee \
+    --tx-body-file "$draft" \
+    --protocol-params-file "${NODE_HOME}/params.json" \
+    --tx-in-count "$n" --tx-out-count "$outs" --witness-count "$wit" 2>/dev/null) || return 1
+  parse_fee "$raw"
 }
 
 # =============================================================================
@@ -630,23 +764,27 @@ wallet_show_balance() {
     echo
   fi
 
-  local reward_balance
+  local reward_balance pledge_lovelace
   reward_balance=$(get_reward_balance)
-
-  local pledge_lovelace=0
-  local pool_info
-  pool_info=$(get_pool_info)
-  [[ -n "$pool_info" ]] && pledge_lovelace=$(echo "$pool_info" | jq -r '.pledge // 0')
+  pledge_lovelace=$(_current_pledge)
 
   echo -e "  ${FG_CYAN}payment.addr${NC}"
   echo -e "    $(t "アドレス" "Address") : $(cat "${NODE_HOME}/payment.addr")"
-  echo -e "    $(t "残高    " "Balance") : $(format_ada $pay_balance) ADA"
+  echo -e "    $(t "残高    " "Balance") : $(format_ada ${pay_balance:-0}) ADA"
   echo -e "    UTXO     : ${utxo_count}$(t " 件" "")"
   echo
   echo -e "  ${FG_CYAN}$(t "stake.addr（報酬）" "stake.addr (rewards)")${NC}"
-  echo -e "    $(t "残高" "Balance") : $(format_ada $reward_balance) ADA"
+  if [[ -n "$reward_balance" ]]; then
+    echo -e "    $(t "残高" "Balance") : $(format_ada $reward_balance) ADA"
+  else
+    echo -e "    $(t "残高" "Balance") : ${FG_RED}$(t "取得できません（ノード未同期、または stake アドレス未登録）" "unavailable (node not synced, or stake address not registered)")${NC}"
+  fi
   echo
-  [[ $pledge_lovelace -gt 0 ]] && warn "$(t "誓約額 $(format_ada $pledge_lovelace) ADA を維持してください" "Keep at least the pledge of $(format_ada $pledge_lovelace) ADA")"
+  if [[ -n "$pledge_lovelace" ]]; then
+    [[ $pledge_lovelace -gt 0 ]] && warn "$(t "誓約額 $(format_ada $pledge_lovelace) ADA を維持してください" "Keep at least the pledge of $(format_ada $pledge_lovelace) ADA")"
+  else
+    warn "$(t "誓約額を取得できませんでした（ノード・Koios とも）" "Could not get the pledge (neither node nor Koios)")"
+  fi
 
   press_enter
 }
@@ -658,6 +796,10 @@ wallet_send_reward() {
   local reward_balance
   reward_balance=$(get_reward_balance)
 
+  if [[ -z "$reward_balance" ]]; then
+    err "$(t "報酬残高を取得できません（ノード未同期、または stake アドレス未登録）" "Cannot get the reward balance (node not synced, or stake address not registered)")"
+    press_enter; return
+  fi
   if [[ $reward_balance -eq 0 ]]; then
     warn "$(t "引き出せる報酬がありません" "No rewards available to withdraw")"
     press_enter
@@ -681,6 +823,7 @@ wallet_send_reward() {
       echo -en "  ${FG_WHITE}$(t "送金先（addr1... または \$handle）" "Destination (addr1... or \$handle)")：${NC} "
       local dest_input
       read -r dest_input
+      [[ -z "$dest_input" || "$dest_input" == "b" || "$dest_input" == "q" ]] && return
       if [[ "${dest_input}" == \$* ]]; then
         info "$(t "ADAhandle を解決中..." "Resolving ADAhandle...")"
         dest_addr=$(resolve_handle "$dest_input")
@@ -688,10 +831,14 @@ wallet_send_reward() {
           err "$(t "ADAhandle が見つかりませんでした" "ADAhandle not found"): ${dest_input}"
           press_enter; return
         fi
-        dest_label="${dest_input}（${dest_addr:0:20}...）"
+        dest_label="${dest_input}"
       else
         dest_addr="$dest_input"
-        dest_label="${dest_addr:0:30}..."
+        dest_label="$(t "外部アドレス" "external address")"
+      fi
+      if ! valid_addr "$dest_addr"; then
+        err "$(t "送金先アドレスが不正です（mainnet の addr1… ではない、または誤り）" "Invalid destination (not a mainnet addr1… address, or a typo)"): ${dest_addr}"
+        press_enter; return
       fi
       ;;
     1)
@@ -701,48 +848,50 @@ wallet_send_reward() {
     99) return ;;
   esac
 
+  reset_tx_files
   info "$(t "tx.raw を作成中です。しばらくお待ちください…" "Building tx.raw, please wait…")"
   info "$(t "（作成後、この tx.raw をエアギャップに貼り付けて署名します）" "(after building, paste this tx.raw on the air-gap and sign it)")"
-  get_params
+  get_params || { err "$(t "プロトコルパラメータを取得できません" "Cannot fetch protocol parameters")"; press_enter; return; }
   local result pay_balance tx_in
   result=$(get_payment_balance)
   pay_balance=$(awk '{print $1}' <<< "${result}")
   tx_in=$(awk '{$1=""; print $0}' <<< "${result}")
+  if [[ -z "${tx_in// /}" || ! "$pay_balance" =~ ^[0-9]+$ ]]; then
+    err "$(t "payment アドレスに利用可能な UTxO がありません（手数料の支払いに 1 つ必要です）。" "No usable UTxO at the payment address (one is needed to pay the fee).")"
+    press_enter; return
+  fi
 
-  cardano-cli latest transaction build-raw \
-    ${tx_in} \
-    --tx-out "${dest_addr}+0" \
-    --tx-out "$(cat ${NODE_HOME}/payment.addr)+0" \
-    --withdrawal "$(cat ${NODE_HOME}/stake.addr)+${reward_balance}" \
-    --invalid-hereafter 0 --fee 0 \
-    --out-file "${NODE_HOME}/tx.draft" 2>/dev/null
+  local pay_addr stake_addr
+  pay_addr=$(cat "${NODE_HOME}/payment.addr"); stake_addr=$(cat "${NODE_HOME}/stake.addr")
 
   local fee
-  fee=$(cardano-cli latest transaction calculate-min-fee \
-    --tx-body-file "${NODE_HOME}/tx.draft" \
-    --protocol-params-file "${NODE_HOME}/params.json" \
-    --tx-in-count "$(count_tx_ins "$tx_in")" --tx-out-count 2 --witness-count 2 \
-    2>/dev/null)
-  fee=$(parse_fee "$fee")
+  fee=$(estimate_fee 2 2 ${tx_in} \
+    --tx-out "${dest_addr}+0" --tx-out "${pay_addr}+0" \
+    --withdrawal "${stake_addr}+${reward_balance}") \
+    || { err "$(t "手数料を計算できませんでした" "Could not calculate the fee")"; press_enter; return; }
 
   local receive_amount=$(( reward_balance - fee ))
+  if [[ $receive_amount -lt 1000000 ]]; then
+    err "$(t "手数料を引くと受取額が 1 ADA 未満になるため送金できません（報酬 $(format_ada $reward_balance) ADA / 手数料 $(format_ada $fee) ADA）。" "After the fee, less than 1 ADA would be received, so this cannot be sent (rewards $(format_ada $reward_balance) ADA / fee $(format_ada $fee) ADA).")"
+    press_enter; return
+  fi
   local ttl; ttl=$(get_ttl)
 
-  cardano-cli latest transaction build-raw \
-    ${tx_in} \
+  build_tx_raw ${tx_in} \
     --tx-out "${dest_addr}+${receive_amount}" \
-    --tx-out "$(cat ${NODE_HOME}/payment.addr)+${pay_balance}" \
-    --withdrawal "$(cat ${NODE_HOME}/stake.addr)+${reward_balance}" \
-    --invalid-hereafter ${ttl} --fee ${fee} \
-    --out-file "${NODE_HOME}/tx.raw" 2>/dev/null
+    --tx-out "${pay_addr}+${pay_balance}" \
+    --withdrawal "${stake_addr}+${reward_balance}" \
+    --invalid-hereafter ${ttl} --fee ${fee} || { press_enter; return; }
 
   echo
   echo -e "  ${FG_CYAN}── $(t "送金内容の確認" "Review transfer")${NC}"
   echo -e "  $(t "送金先" "To    ") : ${dest_label}"
+  echo -e "  ${FG_WHITE}${dest_addr}${NC}"
   echo -e "  $(t "報酬額" "Reward") : $(format_ada $reward_balance) ADA"
   echo -e "  $(t "手数料" "Fee   ") : $(format_ada $fee) ADA"
   echo -e "  $(t "受取額" "Net   ") : $(format_ada $receive_amount) ADA"
   echo -e "${SEP}"
+  [[ $choice -eq 0 ]] && warn "$(t "送金先アドレスを、最初から最後まで目で確認してください。" "Check the destination address from start to end.")"
 
   confirm "$(t "実行しますか？" "Proceed?")" || return
 
@@ -764,28 +913,43 @@ wallet_send_payment() {
   result=$(get_payment_balance)
   pay_balance=$(awk '{print $1}' <<< "${result}")
   tx_in=$(awk '{$1=""; print $0}' <<< "${result}")
+  if [[ -z "${tx_in// /}" || ! "$pay_balance" =~ ^[0-9]+$ || "$pay_balance" -eq 0 ]]; then
+    err "$(t "payment アドレスに利用可能な UTxO がありません。" "No usable UTxO at the payment address.")"
+    info "$(t "ノードが同期しているか、payment.addr に資金があるか確認してください。" "Check that the node is synced and payment.addr has funds.")"
+    press_enter; return
+  fi
 
-  local pledge_lovelace=0
-  local pool_info
-  pool_info=$(get_pool_info)
-  [[ -n "$pool_info" ]] && pledge_lovelace=$(echo "$pool_info" | jq -r '.pledge // 0')
+  local pledge_lovelace pledge_known=true
+  pledge_lovelace=$(_current_pledge)
+  if [[ -z "$pledge_lovelace" ]]; then
+    pledge_known=false; pledge_lovelace=0
+  fi
 
   local est_fee=200000
   local pledge_max=$(( pay_balance - pledge_lovelace - est_fee ))   # 誓約維持で送れる目安
   local abs_max=$(( pay_balance - est_fee ))                        # 物理的な上限（全額送金）
 
   echo -e "  $(t "残高                " "Balance             ") : $(format_ada $pay_balance) ADA"
-  echo -e "  $(t "誓約額              " "Pledge              ") : $(format_ada $pledge_lovelace) ADA"
-  echo -e "  $(t "誓約維持で送れる目安" "Sendable (keep pledge)") : $(format_ada $pledge_max) ADA"
+  if [[ "$pledge_known" == "true" ]]; then
+    echo -e "  $(t "誓約額              " "Pledge              ") : $(format_ada $pledge_lovelace) ADA"
+    echo -e "  $(t "誓約維持で送れる目安" "Sendable (keep pledge)") : $(format_ada $pledge_max) ADA"
+  else
+    echo -e "  $(t "誓約額              " "Pledge              ") : ${FG_RED}$(t "取得できません" "unavailable")${NC}"
+    warn "$(t "誓約額を確認できないため、誓約割れの判定ができません。" "The pledge is unknown, so a pledge shortfall cannot be detected.")"
+  fi
   echo -e "  $(t "送金可能上限（全額）" "Max sendable (all)  ") : $(format_ada $abs_max) ADA"
   info "$(t "誓約を下回る送金も可能です（プール引退時など）。下回る場合は確認が出ます。" "Sending below the pledge is allowed (e.g. pool retirement); you'll be asked to confirm if it does.")"
   echo
 
   echo -e "  ${FG_GRAY}  $(t "b: 戻る" "b: back")${NC}"
-  echo -en "  ${FG_WHITE}$(t "送金先アドレス" "Destination address")：${NC} "
   local dest_addr
-  read -r dest_addr
-  [[ -z "$dest_addr" || "$dest_addr" == "b" || "$dest_addr" == "q" ]] && return
+  while true; do
+    echo -en "  ${FG_WHITE}$(t "送金先アドレス" "Destination address")：${NC} "
+    read -r dest_addr
+    [[ -z "$dest_addr" || "$dest_addr" == "b" || "$dest_addr" == "q" ]] && return
+    valid_addr "$dest_addr" && break
+    echo; err "$(t "送金先アドレスが不正です（mainnet の addr1… ではない、または誤り）" "Invalid destination (not a mainnet addr1… address, or a typo)")"; echo
+  done
 
   local send_lovelace=0 send_all=false send_ada=""
   while true; do
@@ -797,7 +961,10 @@ wallet_send_payment() {
     fi
     send_lovelace=$(ada_to_lovelace "$send_ada")
     if [[ ! "$send_lovelace" =~ ^[0-9]+$ || $send_lovelace -le 0 ]]; then
-      echo; err "$(t "金額の入力が不正です" "Invalid amount")"; echo; continue
+      echo; err "$(t "金額の入力が不正です（例: 100 / 12.5）" "Invalid amount (e.g. 100 / 12.5)")"; echo; continue
+    fi
+    if [[ $send_lovelace -lt 1000000 ]]; then
+      echo; err "$(t "1 ADA 未満は送金できません" "Cannot send less than 1 ADA")"; echo; continue
     fi
     if [[ $send_lovelace -gt $abs_max ]]; then
       echo
@@ -809,40 +976,21 @@ wallet_send_payment() {
     break
   done
 
+  reset_tx_files
   info "$(t "tx.raw を作成中です。しばらくお待ちください…" "Building tx.raw, please wait…")"
   info "$(t "（作成後、この tx.raw をエアギャップに貼り付けて署名します）" "(after building, paste this tx.raw on the air-gap and sign it)")"
-  get_params
+  get_params || { err "$(t "プロトコルパラメータを取得できません" "Cannot fetch protocol parameters")"; press_enter; return; }
   local min_utxo=1000000   # おつりがこれ未満なら全額送金へ切替（0 lovelace 出力は無効なため）
   local fee change=0 ttl
-
-  _build_fee_draft() {   # $1=出力数(1|2)
-    if [[ "$1" == "1" ]]; then
-      cardano-cli latest transaction build-raw ${tx_in} \
-        --tx-out "${dest_addr}+0" \
-        --invalid-hereafter 0 --fee 0 \
-        --out-file "${NODE_HOME}/tx.draft" 2>/dev/null
-    else
-      cardano-cli latest transaction build-raw ${tx_in} \
-        --tx-out "${dest_addr}+0" \
-        --tx-out "$(cat ${NODE_HOME}/payment.addr)+0" \
-        --invalid-hereafter 0 --fee 0 \
-        --out-file "${NODE_HOME}/tx.draft" 2>/dev/null
-    fi
-    local f
-    f=$(cardano-cli latest transaction calculate-min-fee \
-      --tx-body-file "${NODE_HOME}/tx.draft" \
-      --protocol-params-file "${NODE_HOME}/params.json" \
-      --tx-in-count "$(count_tx_ins "$tx_in")" --tx-out-count "$1" --witness-count 1 \
-      2>/dev/null)
-    parse_fee "$f"
-  }
+  local pay_addr; pay_addr=$(cat "${NODE_HOME}/payment.addr")
+  local fee_err="$(t "手数料を計算できませんでした" "Could not calculate the fee")"
 
   if [[ "$send_all" == "true" ]]; then
-    fee=$(_build_fee_draft 1)
+    fee=$(estimate_fee 1 1 ${tx_in} --tx-out "${dest_addr}+0") || { err "$fee_err"; press_enter; return; }
     send_lovelace=$(( pay_balance - fee ))
     change=0
   else
-    fee=$(_build_fee_draft 2)
+    fee=$(estimate_fee 1 2 ${tx_in} --tx-out "${dest_addr}+0" --tx-out "${pay_addr}+0") || { err "$fee_err"; press_enter; return; }
     change=$(( pay_balance - send_lovelace - fee ))
     if [[ $change -lt 0 ]]; then
       err "$(t "残高不足です（手数料込みで送れません）" "Insufficient balance (cannot cover amount + fee)")"; press_enter; return
@@ -850,43 +998,47 @@ wallet_send_payment() {
     if [[ $change -lt $min_utxo ]]; then
       warn "$(t "おつりが最小UTxO未満のため、全額送金に切り替えます。" "Change is below the minimum UTxO; switching to full send.")"
       send_all=true
-      fee=$(_build_fee_draft 1)
+      fee=$(estimate_fee 1 1 ${tx_in} --tx-out "${dest_addr}+0") || { err "$fee_err"; press_enter; return; }
       send_lovelace=$(( pay_balance - fee ))
       change=0
     fi
   fi
 
   # 誓約チェック：送金後の残高が誓約を下回る場合はブロックせず確認する
-  if [[ $pledge_lovelace -gt 0 && $change -lt $pledge_lovelace ]]; then
+  if [[ "$pledge_known" != "true" ]]; then
+    echo
+    warn "$(t "誓約額を確認できないまま送金します。送金後の残高 $(format_ada $change) ADA が誓約を下回ると、そのエポックの報酬が 0 になります。" "Sending without knowing the pledge. If the remaining $(format_ada $change) ADA is below the pledge, that epoch's rewards become 0.")"
+    confirm "$(t "誓約額を自分で確認済みとして続けますか？" "Continue, having checked the pledge yourself?")" || return
+  elif [[ $pledge_lovelace -gt 0 && $change -lt $pledge_lovelace ]]; then
     echo
     warn "$(t "送金後の残高 $(format_ada $change) ADA は誓約額 $(format_ada $pledge_lovelace) ADA を下回ります。" "Balance after sending, $(format_ada $change) ADA, is below the pledge of $(format_ada $pledge_lovelace) ADA.")"
     info "$(t "プール引退などで全額を引き出す場合は続行してください。" "Continue if you are withdrawing everything (e.g. retiring the pool).")"
-    info "$(t "現役プールで誓約を割ると、そのエポックのブロック生成・報酬に影響します。" "For an active pool, falling below pledge affects that epoch's block production and rewards.")"
+    info "$(t "現役プールで誓約を割ると、そのエポックの報酬が 0 になります。" "For an active pool, falling below pledge makes that epoch's rewards 0.")"
     confirm "$(t "誓約を下回りますが、続けますか？" "This goes below the pledge. Continue?")" || return
   fi
 
   ttl=$(get_ttl)
   if [[ "$send_all" == "true" ]]; then
-    cardano-cli latest transaction build-raw ${tx_in} \
+    build_tx_raw ${tx_in} \
       --tx-out "${dest_addr}+${send_lovelace}" \
-      --invalid-hereafter ${ttl} --fee ${fee} \
-      --out-file "${NODE_HOME}/tx.raw" 2>/dev/null
+      --invalid-hereafter ${ttl} --fee ${fee} || { press_enter; return; }
   else
-    cardano-cli latest transaction build-raw ${tx_in} \
+    build_tx_raw ${tx_in} \
       --tx-out "${dest_addr}+${send_lovelace}" \
-      --tx-out "$(cat ${NODE_HOME}/payment.addr)+${change}" \
-      --invalid-hereafter ${ttl} --fee ${fee} \
-      --out-file "${NODE_HOME}/tx.raw" 2>/dev/null
+      --tx-out "${pay_addr}+${change}" \
+      --invalid-hereafter ${ttl} --fee ${fee} || { press_enter; return; }
   fi
 
   echo
   echo -e "  ${FG_CYAN}── $(t "送金内容の確認" "Review transfer")${NC}"
-  echo -e "  $(t "送金先" "To    ") : ${dest_addr:0:40}"
+  echo -e "  $(t "送金先" "To    ") :"
+  echo -e "  ${FG_WHITE}${dest_addr}${NC}"
   echo -e "  $(t "送金額" "Amount") : $(format_ada $send_lovelace) ADA（${send_lovelace} lovelace）"
   echo -e "  $(t "手数料" "Fee   ") : $(format_ada $fee) ADA"
   echo -e "  $(t "おつり" "Change") : $(format_ada $change) ADA"
   [[ "$send_all" == "true" ]] && echo -e "  ${FG_GRAY}$(t "（全額送金：おつり無し）" "(full send: no change)")${NC}"
   echo -e "${SEP}"
+  warn "$(t "送金先アドレスを、最初から最後まで目で確認してください。" "Check the destination address from start to end.")"
 
   confirm "$(t "実行しますか？" "Proceed?")" || return
 
@@ -919,23 +1071,49 @@ menu_pool_check() {
 pool_health_check() {
   clear
   section "$(t "ブロック生成 ヘルスチェック" "Block production health check")"
+  info "$(t "確認中です。しばらくお待ちください…" "Checking, please wait…")"
+  echo
 
-  local all_ok=true
+  local all_ok=true hint_kes=false
 
-  # ノード起動確認
+  # ── ノード ────────────────────────────────────────────────
   echo -e "  ${FG_CYAN}$(t "ノード起動状態" "Node status")${NC}"
   local pid
   pid=$(pgrep -x cardano-node 2>/dev/null | head -1 || echo "")
   if [[ -n "$pid" ]]; then
     ok "$(t "cardano-node 起動中" "cardano-node running")（PID: ${pid}）"
+    # BP として起動しているか（KES・証明書の指定がなければ forge しない）
+    local cmdline
+    cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || echo "")
+    if [[ -n "$cmdline" ]]; then
+      if [[ "$cmdline" == *--shelley-operational-certificate* && "$cmdline" == *--shelley-kes-key* && "$cmdline" == *--shelley-vrf-key* ]]; then
+        ok "$(t "BP として起動（KES・VRF・証明書を指定）" "Running as BP (KES, VRF and cert given)")"
+      else
+        err "$(t "BP として起動していません（--shelley-kes-key / --shelley-vrf-key / --shelley-operational-certificate の指定がない）" "Not running as BP (missing --shelley-kes-key / --shelley-vrf-key / --shelley-operational-certificate)")"
+        all_ok=false
+      fi
+    fi
+    # 同期状況
+    local sync
+    sync=$(cardano-cli latest query tip ${NETWORK} 2>/dev/null | jq -r '.syncProgress // empty' 2>/dev/null)
+    if [[ -z "$sync" ]]; then
+      err "$(t "ノードが応答しません（起動直後の台帳読み込み中の可能性）" "The node does not answer (it may still be loading the ledger)")"
+      all_ok=false
+    elif awk "BEGIN { exit !(${sync} >= 99.99) }"; then
+      ok "$(t "同期" "Sync") : ${sync} %"
+    else
+      err "$(t "同期が終わっていません" "Not fully synced") : ${sync} %"
+      all_ok=false
+    fi
   else
     err "$(t "cardano-node が起動していません" "cardano-node is not running")"
     all_ok=false
   fi
   echo
 
-  # 必須ファイル確認
+  # ── 必須ファイル ──────────────────────────────────────────
   echo -e "  ${FG_CYAN}$(t "必須ファイル" "Required files")${NC}"
+  local f
   for f in kes.skey kes.vkey vrf.skey vrf.vkey node.cert; do
     if [[ -f "${NODE_HOME}/${f}" ]]; then
       ok "${f}"
@@ -946,7 +1124,7 @@ pool_health_check() {
   done
   echo
 
-  # KES 状態確認
+  # ── KES ───────────────────────────────────────────────────
   echo -e "  ${FG_CYAN}$(t "KES 証明書の状態" "KES certificate status")${NC}"
   local kes_info
   kes_info=$(cardano-cli latest query kes-period-info \
@@ -955,36 +1133,174 @@ pool_health_check() {
     | sed -n '/^[[:space:]]*{/,$p' || echo "")
 
   if [[ -n "$kes_info" ]]; then
-    local kes_current kes_expiry kes_counter kes_expiry_date slots_per_kes
+    local kes_current kes_expiry kes_start kes_counter state_counter kes_expiry_date slots_per_kes
     kes_current=$(echo "$kes_info"      | jq -r '.qKesCurrentKesPeriod // "0"')
     kes_expiry=$(echo "$kes_info"       | jq -r '.qKesEndKesInterval // "0"')
+    kes_start=$(echo "$kes_info"        | jq -r '.qKesStartKesInterval // empty')
     kes_counter=$(echo "$kes_info"      | jq -r '.qKesOnDiskOperationalCertificateNumber // "0"')
+    state_counter=$(echo "$kes_info"    | jq -r '.qKesNodeStateOperationalCertificateNumber // empty')
     kes_expiry_date=$(echo "$kes_info"  | jq -r '.qKesKesKeyExpiry // ""')
     slots_per_kes=$(echo "$kes_info"    | jq -r '.qKesSlotsPerKesPeriod // 129600')
     local kes_remaining=$(( ${kes_expiry:-0} - ${kes_current:-0} ))
     local kes_days=$(( kes_remaining * slots_per_kes / 86400 ))
 
-    if [[ $kes_remaining -gt 0 ]]; then
-      ok "$(t "KES 残日数" "KES days left") : $(t "約${kes_days}日（残り${kes_remaining}期）" "~${kes_days} days (${kes_remaining} periods)")"
-      ok "$(t "opcert カウンター" "opcert counter") : ${kes_counter}"
-      [[ -n "$kes_expiry_date" ]] && info "$(t "有効期限" "Expiry") : ${kes_expiry_date}"
-    else
+    if [[ $kes_remaining -le 0 ]]; then
       err "$(t "KES 期限切れ（現在期=${kes_current}  期限期=${kes_expiry}）" "KES expired (current=${kes_current}  end=${kes_expiry})")"
-      all_ok=false
+      all_ok=false; hint_kes=true
+    elif [[ $kes_days -lt 14 ]]; then
+      warn "$(t "KES 残日数 : 約${kes_days}日（残り${kes_remaining}期）— 早めに更新してください" "KES days left: ~${kes_days} days (${kes_remaining} periods) — rotate soon")"
+      hint_kes=true
+    else
+      ok "$(t "KES 残日数" "KES days left") : $(t "約${kes_days}日（残り${kes_remaining}期）" "~${kes_days} days (${kes_remaining} periods)")"
+    fi
+    [[ -n "$kes_expiry_date" ]] && info "$(t "有効期限" "Expiry") : ${kes_expiry_date}"
+
+    # 開始期が未来の証明書は無効
+    if [[ "$kes_start" =~ ^[0-9]+$ && "$kes_current" =~ ^[0-9]+$ && $kes_start -gt $kes_current ]]; then
+      err "$(t "証明書の開始 KES 期（${kes_start}）が現在の期（${kes_current}）より先です。この証明書は無効です。" "The cert's start KES period (${kes_start}) is after the current period (${kes_current}); the cert is invalid.")"
+      all_ok=false; hint_kes=true
+    fi
+
+    # 証明書の番号は「チェーン上の値」か「その +1」でないと、作ったブロックが拒否される
+    if [[ "$state_counter" =~ ^[0-9]+$ ]] && [[ "$kes_counter" =~ ^[0-9]+$ ]]; then
+      if (( kes_counter == state_counter || kes_counter == state_counter + 1 )); then
+        ok "$(t "opcert カウンター（証明書｜チェーン）" "opcert counter (cert | chain)") : ${kes_counter} | ${state_counter}"
+      else
+        err "$(t "opcert カウンターが不整合（証明書=${kes_counter}｜チェーン=${state_counter}）" "opcert counter mismatch (cert=${kes_counter} | chain=${state_counter})")"
+        warn "$(t "証明書の番号は ${state_counter} か $(( state_counter + 1 )) である必要があります。このままでは作ったブロックが拒否されます。" "The cert number must be ${state_counter} or $(( state_counter + 1 )). Blocks made now will be rejected.")"
+        info "$(t "エアギャップで --counter-value $(( state_counter + 1 )) として node.cert を発行し直してください（KES キーはそのままで可）。" "Re-issue node.cert on the air-gap with --counter-value $(( state_counter + 1 )) (the KES key can stay).")"
+        all_ok=false
+      fi
+    else
+      ok "$(t "opcert カウンター（証明書）" "opcert counter (cert)") : ${kes_counter}  $(t "（チェーン上の値なし＝ブロック未生成）" "(no on-chain value = no blocks yet)")"
     fi
   else
     err "$(t "KES 情報を取得できません" "Cannot fetch KES info")"
     all_ok=false
   fi
+
+  # node.cert に入っている KES 公開鍵と kes.vkey が同じか
+  # （node.cert の cborHex は 8284 5820 <KES 公開鍵 32 バイト>… で始まる）
+  local cert_cbor kes_cbor
+  cert_cbor=$(jq -r '.cborHex // empty' "${NODE_HOME}/node.cert" 2>/dev/null)
+  kes_cbor=$(jq -r '.cborHex // empty' "${NODE_HOME}/kes.vkey" 2>/dev/null)
+  if [[ "$cert_cbor" == 82845820* && "$kes_cbor" == 5820* ]]; then
+    if [[ "${cert_cbor:8:64}" == "${kes_cbor:4:64}" ]]; then
+      ok "$(t "node.cert と kes.vkey の組み合わせ : 一致" "node.cert matches kes.vkey")"
+    else
+      err "$(t "node.cert と kes.vkey が一致しません（別の KES キー用の証明書です）" "node.cert does not match kes.vkey (it was issued for another KES key)")"
+      all_ok=false; hint_kes=true
+    fi
+  fi
+
+  # 差し替えたのに再起動していないか（ノード起動後にファイルが更新されている）
+  if [[ -n "$pid" ]]; then
+    local up now started mt
+    up=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+    if [[ "$up" =~ ^[0-9]+$ ]]; then
+      now=$(date +%s); started=$(( now - up ))
+      for f in node.cert kes.skey; do
+        mt=$(stat -c %Y "${NODE_HOME}/${f}" 2>/dev/null || echo 0)
+        if [[ "$mt" =~ ^[0-9]+$ && $mt -gt $(( started + 5 )) ]]; then
+          err "$(t "${f} がノード起動後に更新されています。再起動するまで新しいファイルは使われません。" "${f} was changed after the node started; it is not used until you restart.")"
+          all_ok=false
+        fi
+      done
+    fi
+  fi
   echo
 
-  # 総合判定
+  # ── VRF ───────────────────────────────────────────────────
+  echo -e "  ${FG_CYAN}$(t "VRF キー照合" "VRF key check")${NC}"
+  local pstate kinfo
+  pstate=$(_pool_state)
+  kinfo=$(get_pool_info)
+  # vrf.skey（seed 32 + 公開鍵 32 バイト）の後半と vrf.vkey が同じか
+  local vs vk
+  vs=$(jq -r '.cborHex // empty' "${NODE_HOME}/vrf.skey" 2>/dev/null)
+  vk=$(jq -r '.cborHex // empty' "${NODE_HOME}/vrf.vkey" 2>/dev/null)
+  if [[ "$vs" == 5840* && ${#vs} -eq 132 && "$vk" == 5820* ]]; then
+    if [[ "${vs:68:64}" == "${vk:4:64}" ]]; then
+      ok "$(t "vrf.skey と vrf.vkey : 一致" "vrf.skey matches vrf.vkey")"
+    else
+      err "$(t "vrf.skey と vrf.vkey が一致しません" "vrf.skey does not match vrf.vkey")"
+      all_ok=false
+    fi
+  fi
+  # vrf.vkey とチェーンに登録された VRF が同じか
+  local vrf_local vrf_chain vrf_src
+  vrf_local=$(cardano-cli latest node key-hash-VRF --verification-key-file "${NODE_HOME}/vrf.vkey" 2>/dev/null | tr -d '[:space:]')
+  vrf_chain=$(echo "$pstate" | _pool_state_get spsVrf vrf); vrf_src="node"
+  if [[ ! "$vrf_chain" =~ ^[0-9a-f]{64}$ ]]; then
+    vrf_chain=$(echo "$kinfo" | jq -r '.vrf_key_hash // empty' 2>/dev/null); vrf_src="Koios"
+  fi
+  if [[ -z "$vrf_local" || -z "$vrf_chain" ]]; then
+    warn "$(t "VRF の登録値を照合できませんでした（pool.id が無い、またはノード・Koios から取得できない）" "Could not compare with the registered VRF (no pool.id, or neither node nor Koios answered)")"
+  elif [[ "$vrf_local" == "$vrf_chain" ]]; then
+    ok "$(t "vrf.vkey とチェーン上の登録値 : 一致（${vrf_src}）" "vrf.vkey matches the registered value (${vrf_src})")"
+  else
+    err "$(t "vrf.vkey がチェーンに登録された VRF と違います。このままではリーダーに選ばれません。" "vrf.vkey differs from the registered VRF. The pool will never be elected leader.")"
+    all_ok=false
+  fi
+  echo
+
+  # ── 誓約・委任・引退 ──────────────────────────────────────
+  echo -e "  ${FG_CYAN}$(t "誓約・委任" "Pledge and delegation")${NC}"
+  local pledge
+  pledge=$(echo "$pstate" | _pool_state_get spsPledge pledge)
+  [[ "$pledge" =~ ^[0-9]+$ ]] || pledge=$(echo "$kinfo" | jq -r '.pledge // empty' 2>/dev/null)
+  local sinfo deleg rew bal
+  sinfo=$(cardano-cli latest query stake-address-info --address "$(cat "${NODE_HOME}/stake.addr" 2>/dev/null)" ${NETWORK} 2>/dev/null)
+  deleg=$(echo "$sinfo" | jq -r '.[0].stakeDelegation // empty' 2>/dev/null)
+  rew=$(echo "$sinfo" | jq -r '.[0].rewardAccountBalance // empty' 2>/dev/null)
+  bal=$(get_payment_balance | awk '{print $1}')
+  if [[ "$pledge" =~ ^[0-9]+$ && "$bal" =~ ^[0-9]+$ ]]; then
+    local owner_stake=$(( bal + ${rew:-0} ))
+    if [[ $owner_stake -ge $pledge ]]; then
+      ok "$(t "誓約 : 達成（オーナー保有 $(format_ada $owner_stake) / 誓約 $(format_ada $pledge) ADA）" "Pledge met (owner holds $(format_ada $owner_stake) / pledge $(format_ada $pledge) ADA)")"
+    else
+      err "$(t "誓約を満たしていません（オーナー保有 $(format_ada $owner_stake) / 誓約 $(format_ada $pledge) ADA）。このままではエポックの報酬が 0 になります。" "Pledge not met (owner holds $(format_ada $owner_stake) / pledge $(format_ada $pledge) ADA). Epoch rewards will be 0.")"
+      all_ok=false
+    fi
+  else
+    warn "$(t "誓約の達成状況を確認できませんでした" "Could not check whether the pledge is met")"
+  fi
+  local my_hex deleg_hex
+  my_hex=$(_pool_id_hex 2>/dev/null || echo "")
+  deleg_hex=$( [[ -n "$deleg" ]] && _b32 dec "$deleg" || echo "")
+  if [[ -z "$sinfo" || "$sinfo" == "[]" ]]; then
+    warn "$(t "stake.addr の状態を取得できませんでした" "Could not get the stake.addr status")"
+  elif [[ -z "$deleg" ]]; then
+    err "$(t "stake.addr がどのプールにも委任していません（誓約に数えられません）" "stake.addr is not delegated to any pool (it does not count toward the pledge)")"
+    all_ok=false
+  elif [[ -n "$my_hex" && -n "$deleg_hex" ]]; then
+    if [[ "$deleg_hex" == "$my_hex" ]]; then
+      ok "$(t "stake.addr の委任先 : 自分のプール" "stake.addr is delegated to this pool")"
+    else
+      err "$(t "stake.addr が別のプールに委任しています（誓約に数えられません）: ${deleg}" "stake.addr is delegated to another pool (it does not count toward the pledge): ${deleg}")"
+      all_ok=false
+    fi
+  else
+    warn "$(t "stake.addr の委任先を照合できませんでした（委任先: ${deleg}）" "Could not compare the stake.addr delegation (delegated to: ${deleg})")"
+  fi
+  # 引退の予定
+  local retiring
+  retiring=$(echo "$pstate" | jq -r '[.[]? | .retiring? // empty] | first // empty' 2>/dev/null)
+  [[ -z "$retiring" ]] && retiring=$(echo "$kinfo" | jq -r '.retiring_epoch // empty' 2>/dev/null)
+  if [[ -n "$retiring" ]]; then
+    err "$(t "このプールは引退が予定されています（エポック ${retiring}）" "This pool is scheduled to retire (epoch ${retiring})")"
+    all_ok=false
+  fi
+  echo
+
+  # ── 総合判定 ──────────────────────────────────────────────
   echo -e "  ${FG_CYAN}$(t "総合判定" "Overall")${NC}"
   if [[ "$all_ok" == "true" ]]; then
     ok "$(t "ブロック生成可能な状態です" "Ready to produce blocks")"
+    [[ "$hint_kes" == "true" ]] && warn "$(t "KES の残りが少なくなっています。[3] KES の更新をする を実行してください" "KES is running low. Run [3] Update KES")"
   else
-    err "$(t "ブロック生成できない状態です" "Not ready to produce blocks")"
-    warn "$(t "[3] KES の更新をする を実行してください" "Run [3] Update KES")"
+    err "$(t "問題があります。上の ❌ の項目を確認してください" "There are problems. Check the ❌ items above")"
+    [[ "$hint_kes" == "true" ]] && warn "$(t "KES の問題は [3] KES の更新をする で直せます" "KES problems can be fixed with [3] Update KES")"
   fi
 
   press_enter
@@ -1401,22 +1717,52 @@ menu_pool_update() {
     press_enter; return
   fi
 
-  local pledge=0 margin=0 cost=0 name="" ticker="" desc="" homepage="" meta_url="" ext_url=""
+  local pledge margin cost name ticker desc homepage meta_url meta_hash reward_addr
+  pledge=$(echo "$pool_info"     | jq -r '.pledge // 0')
+  margin=$(echo "$pool_info"     | jq -r '.margin // 0')
+  cost=$(echo "$pool_info"       | jq -r '.fixed_cost // 0')
+  name=$(echo "$pool_info"       | jq -r '.meta_json.name // ""')
+  ticker=$(echo "$pool_info"     | jq -r '.meta_json.ticker // ""')
+  desc=$(echo "$pool_info"       | jq -r '.meta_json.description // ""')
+  homepage=$(echo "$pool_info"   | jq -r '.meta_json.homepage // ""')
+  meta_url=$(echo "$pool_info"   | jq -r '.meta_url // ""')
+  meta_hash=$(echo "$pool_info"  | jq -r '.meta_hash // ""')
+  reward_addr=$(echo "$pool_info" | jq -r '.reward_addr // ""')
 
-  if [[ -n "$pool_info" ]]; then
-    pledge=$(echo "$pool_info"   | jq -r '.pledge // 0')
-    margin=$(echo "$pool_info"   | jq -r '.margin // 0')
-    cost=$(echo "$pool_info"     | jq -r '.fixed_cost // 0')
-    name=$(echo "$pool_info"     | jq -r '.meta_json.name // ""')
-    ticker=$(echo "$pool_info"   | jq -r '.meta_json.ticker // ""')
-    desc=$(echo "$pool_info"     | jq -r '.meta_json.description // ""')
-    homepage=$(echo "$pool_info" | jq -r '.meta_json.homepage // ""')
-    meta_url=$(echo "$pool_info" | jq -r '.meta_url // ""')
+  # ── 登録内容の引き継ぎ確認（オーナー・報酬アドレス）──
+  # ctool は stake.vkey をオーナー兼報酬アカウントとして証明書を作る。
+  # 今の登録と違う場合に更新すると、オーナーや報酬アドレスが書き換わってしまう。
+  local my_stake owners n_owners
+  my_stake=$(cat "${NODE_HOME}/stake.addr" 2>/dev/null)
+  owners=$(echo "$pool_info" | jq -r '.owners[]? // empty')
+  n_owners=$(grep -c . <<< "$owners")
+  if [[ -z "$my_stake" ]] || ! grep -qxF "$my_stake" <<< "$owners"; then
+    err "$(t "stake.addr がこのプールのオーナーに含まれていません。中断します。" "stake.addr is not an owner of this pool. Aborting.")"
+    press_enter; return
   fi
+  if [[ $n_owners -gt 1 ]]; then
+    err "$(t "オーナーが ${n_owners} 人います。ctool はオーナー 1 人のプールのみ対応です（全員の署名が必要なため）。" "This pool has ${n_owners} owners. ctool supports single-owner pools only (all owners must sign).")"
+    press_enter; return
+  fi
+  if [[ "$reward_addr" != "$my_stake" ]]; then
+    err "$(t "報酬アドレスが stake.addr と違います。ctool で更新すると報酬アドレスが変わるため中断します。" "The reward address differs from stake.addr. Updating with ctool would change it, so aborting.")"
+    echo -e "  ${FG_GRAY}$(t "登録中" "Registered"): ${reward_addr}${NC}"
+    press_enter; return
+  fi
+
+  # ── リレー（今の登録をすべて引き継ぐ）──  形式: 種類|ホスト|ポート
+  local relays=() rl
+  while IFS= read -r rl; do [[ -n "$rl" ]] && relays+=("$rl"); done < <(echo "$pool_info" | jq -r '.relays[]? |
+      if (.ipv4 // "") != "" and (.ipv6 // "") != "" then "both|\(.ipv4),\(.ipv6)|\(.port // 6000)"
+      elif (.ipv4 // "") != "" then "ipv4|\(.ipv4)|\(.port // 6000)"
+      elif (.ipv6 // "") != "" then "ipv6|\(.ipv6)|\(.port // 6000)"
+      elif (.dns  // "") != "" then "dns|\(.dns)|\(.port // 6000)"
+      elif (.srv  // "") != "" then "srv|\(.srv)|"
+      else empty end' 2>/dev/null)
 
   local pledge_ada margin_pct cost_ada
   pledge_ada=$(format_ada "$pledge")
-  margin_pct=$(awk "BEGIN { printf \"%.1f\", ${margin} * 100 }")
+  margin_pct=$(awk "BEGIN { printf \"%.2f\", ${margin} * 100 }")
   cost_ada=$(format_ada "$cost")
 
   echo -e "  ${FG_CYAN}── $(t "現在のプール設定" "Current pool settings")${NC}"
@@ -1428,105 +1774,214 @@ menu_pool_update() {
   echo -e "  desc     : ${desc:0:50}"
   echo -e "  homepage : ${homepage}"
   echo -e "  metadata : ${meta_url}"
-  [[ -n "$ext_url" ]] && echo -e "  extended : ${ext_url}"
+  echo -e "  hash     : ${meta_hash}"
+  _show_relays "${relays[@]}"
   echo -e "${SEP}"
   echo
 
   echo -e "  ${FG_WHITE}$(t "変更する番号を入力してください（複数可、例: 1 3 4）" "Enter the numbers to change (multiple allowed, e.g. 1 3 4)")${NC}"
-  echo -e "  ${FG_GRAY}  1: pledge  2: margin  3: cost  4: metadata  5: extended URL${NC}"
+  echo -e "  ${FG_GRAY}  1: pledge  2: margin  3: cost  4: metadata  5: $(t "リレー" "relays")${NC}"
   echo -e "  ${FG_GRAY}  $(t "b: 戻る" "b: back")${NC}"
   echo -en "  > "
   local nums
   read -r nums
   [[ -z "$nums" || "$nums" == "b" || "$nums" == "q" ]] && return
 
-  local change_pledge=false change_margin=false change_cost=false
-  local change_meta=false change_ext=false
+  get_params || { err "$(t "プロトコルパラメータを取得できません" "Cannot fetch protocol parameters")"; press_enter; return; }
+  local min_cost
+  min_cost=$(jq -r '.minPoolCost // 0' "${NODE_HOME}/params.json" 2>/dev/null)
+  [[ "$min_cost" =~ ^[0-9]+$ ]] || min_cost=0
 
+  local n v
   for n in $nums; do
     case $n in
-      1) change_pledge=true ;;
-      2) change_margin=true ;;
-      3) change_cost=true ;;
-      4) change_meta=true ;;
-      5) change_ext=true ;;
+      1)
+        while true; do
+          echo -en "  ${FG_WHITE}$(t "pledge（ADA・空欄で変更しない）" "pledge (ADA, empty = keep)")：${NC} "
+          read -r v; [[ -z "$v" ]] && break
+          if v=$(ada_to_lovelace "$v"); then pledge="$v"; break; fi
+          err "$(t "数字で入力してください（例: 10000）" "Enter a number (e.g. 10000)")"
+        done ;;
+      2)
+        while true; do
+          echo -en "  ${FG_WHITE}$(t "margin（%・例: 3.0・空欄で変更しない）" "margin (%, e.g. 3.0, empty = keep)")：${NC} "
+          read -r v; [[ -z "$v" ]] && break
+          if [[ "$v" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk "BEGIN { exit !(${v} <= 100) }"; then
+            margin=$(awk "BEGIN { printf \"%.6f\", ${v}/100 }"); break
+          fi
+          err "$(t "0〜100 の数字で入力してください" "Enter a number from 0 to 100")"
+        done ;;
+      3)
+        while true; do
+          echo -en "  ${FG_WHITE}$(t "cost（ADA・最小 $(format_ada $min_cost)・空欄で変更しない）" "cost (ADA, min $(format_ada $min_cost), empty = keep)")：${NC} "
+          read -r v; [[ -z "$v" ]] && break
+          if v=$(ada_to_lovelace "$v") && [[ $v -ge $min_cost ]]; then cost="$v"; break; fi
+          err "$(t "最小値 $(format_ada $min_cost) ADA 以上の数字で入力してください" "Enter a number of at least $(format_ada $min_cost) ADA")"
+        done ;;
+      4) _pool_update_metadata || { press_enter; return; } ;;
+      5) _pool_update_relays   || { press_enter; return; } ;;
     esac
   done
 
-  [[ "$change_pledge" == "true" ]] && {
-    echo -en "  ${FG_WHITE}$(t "pledge（ADA）" "pledge (ADA)")：${NC} "
-    local new_pledge_ada; read -r new_pledge_ada
-    pledge=$(ada_to_lovelace "$new_pledge_ada")
-    pledge_ada="$new_pledge_ada"
-  }
-  [[ "$change_margin" == "true" ]] && {
-    echo -en "  ${FG_WHITE}$(t "margin（%、例: 3.0）" "margin (%, e.g. 3.0)")：${NC} "
-    read -r margin_pct
-    margin=$(awk "BEGIN { printf \"%.6f\", ${margin_pct}/100 }")
-  }
-  [[ "$change_cost" == "true" ]] && {
-    echo -en "  ${FG_WHITE}$(t "cost（ADA）" "cost (ADA)")：${NC} "
-    local new_cost_ada; read -r new_cost_ada
-    cost=$(ada_to_lovelace "$new_cost_ada")
-    cost_ada="$new_cost_ada"
-  }
-  [[ "$change_meta" == "true" ]] && {
-    echo -en "  ${FG_WHITE}name：${NC} ";        read -r name
-    echo -en "  ${FG_WHITE}ticker：${NC} ";      read -r ticker
-    echo -en "  ${FG_WHITE}description：${NC} "; read -r desc
-    echo -en "  ${FG_WHITE}homepage：${NC} ";    read -r homepage
-    echo -en "  ${FG_WHITE}metadata URL：${NC} "; read -r meta_url
+  if [[ ${#relays[@]} -eq 0 ]]; then
+    err "$(t "リレーが 1 つもありません。5 でリレーを入力してください。" "No relays. Enter relays with 5.")"
+    press_enter; return
+  fi
+  if [[ -z "$meta_url" || ! "$meta_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    err "$(t "メタデータの URL かハッシュがありません。4 で設定してください。" "Metadata URL or hash is missing. Set it with 4.")"
+    press_enter; return
+  fi
 
-    jq -n \
-      --arg name "$name" --arg ticker "$ticker" \
-      --arg description "$desc" --arg homepage "$homepage" \
-      '{name: $name, ticker: $ticker, description: $description, homepage: $homepage}' \
-      > "${NODE_HOME}/poolMetaData.json"
-
-    local meta_hash
-    meta_hash=$(cardano-cli latest stake-pool metadata-hash \
-      --pool-metadata-file "${NODE_HOME}/poolMetaData.json")
-    echo "$meta_hash" > "${NODE_HOME}/poolMetaDataHash.txt"
-    ok "$(t "poolMetaData.json を生成しました（hash: ${meta_hash}）" "Generated poolMetaData.json (hash: ${meta_hash})")"
-    warn "$(t "poolMetaData.json をサーバーにアップロードしてください" "Upload poolMetaData.json to your server")"
-    press_enter "$(t "アップロード完了後、Enter を押してください" "Press Enter once the upload is complete")"
-  }
-  [[ "$change_ext" == "true" ]] && {
-    echo -en "  ${FG_WHITE}extended metadata URL：${NC} "; read -r ext_url
-  }
-
+  margin_pct=$(awk "BEGIN { printf \"%.2f\", ${margin} * 100 }")
   echo
   echo -e "  ${FG_CYAN}── $(t "変更後の設定（確認）" "New settings (review)")${NC}"
-  echo -e "  pledge   : ${pledge_ada} ADA（${pledge} lovelace）"
+  echo -e "  pledge   : $(format_ada $pledge) ADA（${pledge} lovelace）"
   echo -e "  margin   : ${margin_pct} %（${margin}）"
-  echo -e "  cost     : ${cost_ada} ADA（${cost} lovelace）"
+  echo -e "  cost     : $(format_ada $cost) ADA（${cost} lovelace）"
   echo -e "  name     : ${name}"
   echo -e "  ticker   : ${ticker}"
   echo -e "  metadata : ${meta_url}"
-  [[ -n "$ext_url" ]] && echo -e "  extended : ${ext_url}"
+  echo -e "  hash     : ${meta_hash}"
+  _show_relays "${relays[@]}"
+  echo -e "  owner / reward : stake.addr"
   echo -e "${SEP}"
 
   confirm "$(t "この内容で pool.cert を生成しますか？" "Generate pool.cert with these settings?")" || return
 
-  _pool_update_trip1 "$pledge" "$margin" "$cost" "$meta_url"
+  _pool_update_trip1 "$pledge" "$margin" "$cost" "$meta_url" "$meta_hash" "${relays[@]}" || { press_enter; return; }
   _pool_update_trip2
 }
 
+# リレー一覧の表示（種類|ホスト|ポート）
+_show_relays() {
+  local r k h p i=1
+  [[ $# -eq 0 ]] && { echo -e "  relays   : ${FG_RED}$(t "なし" "none")${NC}"; return; }
+  for r in "$@"; do
+    IFS='|' read -r k h p <<< "$r"
+    echo -e "  relay ${i}  : ${h}${p:+:${p}}  ${FG_GRAY}(${k})${NC}"
+    i=$(( i + 1 ))
+  done
+}
+
+# メタデータの変更（呼び出し元の name ticker desc homepage meta_url meta_hash を書き換える）
+_pool_update_metadata() {
+  local v
+  info "$(t "空欄で Enter を押すと、今の値のままになります。" "Press Enter on an empty line to keep the current value.")"
+  while true; do
+    echo -en "  ${FG_WHITE}name（$(t "50 文字以内" "max 50 chars")）[${name}]：${NC} "; read -r v
+    [[ -n "$v" ]] && name="$v"
+    [[ ${#name} -ge 1 && ${#name} -le 50 ]] && break
+    err "$(t "1〜50 文字で入力してください" "Enter 1-50 characters")"
+  done
+  while true; do
+    echo -en "  ${FG_WHITE}ticker（$(t "英大文字・数字 3〜5 文字" "3-5 uppercase letters/digits")）[${ticker}]：${NC} "; read -r v
+    [[ -n "$v" ]] && ticker="$v"
+    [[ "$ticker" =~ ^[A-Z0-9]{3,5}$ ]] && break
+    err "$(t "英大文字・数字 3〜5 文字で入力してください" "Enter 3-5 uppercase letters/digits")"
+  done
+  while true; do
+    echo -en "  ${FG_WHITE}description（$(t "255 文字以内" "max 255 chars")）[${desc:0:30}…]：${NC} "; read -r v
+    [[ -n "$v" ]] && desc="$v"
+    [[ ${#desc} -le 255 ]] && break
+    err "$(t "255 文字以内で入力してください" "Enter at most 255 characters")"
+  done
+  while true; do
+    echo -en "  ${FG_WHITE}homepage（$(t "64 文字以内" "max 64 chars")）[${homepage}]：${NC} "; read -r v
+    [[ -n "$v" ]] && homepage="$v"
+    [[ ${#homepage} -le 64 ]] && break
+    err "$(t "64 文字以内で入力してください" "Enter at most 64 characters")"
+  done
+  while true; do
+    echo -en "  ${FG_WHITE}metadata URL（$(t "64 バイト以内" "max 64 bytes")）[${meta_url}]：${NC} "; read -r v
+    [[ -n "$v" ]] && meta_url="$v"
+    [[ "$meta_url" =~ ^https?:// && $(printf '%s' "$meta_url" | wc -c) -le 64 ]] && break
+    err "$(t "http(s):// で始まる 64 バイト以内の URL を入力してください" "Enter an http(s):// URL of at most 64 bytes")"
+  done
+
+  jq -n \
+    --arg name "$name" --arg ticker "$ticker" \
+    --arg description "$desc" --arg homepage "$homepage" \
+    '{name: $name, ticker: $ticker, description: $description, homepage: $homepage}' \
+    > "${NODE_HOME}/poolMetaData.json"
+
+  meta_hash=$(cardano-cli latest stake-pool metadata-hash \
+    --pool-metadata-file "${NODE_HOME}/poolMetaData.json" 2>/dev/null | tr -d '[:space:]')
+  if [[ ! "$meta_hash" =~ ^[0-9a-f]{64}$ ]]; then
+    err "$(t "メタデータのハッシュを計算できませんでした" "Could not compute the metadata hash")"
+    return 1
+  fi
+  echo "$meta_hash" > "${NODE_HOME}/poolMetaDataHash.txt"
+  ok "$(t "poolMetaData.json を生成しました（hash: ${meta_hash}）" "Generated poolMetaData.json (hash: ${meta_hash})")"
+  warn "$(t "${NODE_HOME}/poolMetaData.json を ${meta_url} にアップロードしてください" "Upload ${NODE_HOME}/poolMetaData.json to ${meta_url}")"
+
+  # アップロードされた中身が、登録するハッシュと同じか確かめる
+  local tmp="${NODE_HOME}/poolMetaData.check.json" got
+  while true; do
+    press_enter "$(t "アップロード完了後、Enter を押してください" "Press Enter once the upload is complete")"
+    rm -f "$tmp"
+    curl -sfL --max-time 20 "$meta_url" -o "$tmp" 2>/dev/null
+    got=$(cardano-cli latest stake-pool metadata-hash --pool-metadata-file "$tmp" 2>/dev/null | tr -d '[:space:]')
+    rm -f "$tmp"
+    if [[ "$got" == "$meta_hash" ]]; then
+      ok "$(t "URL の中身とハッシュが一致しました" "The content at the URL matches the hash")"
+      return 0
+    fi
+    if [[ -z "$got" ]]; then
+      warn "$(t "URL から取得できませんでした" "Could not fetch the URL")"
+    else
+      err "$(t "URL の中身が違います（取得: ${got}）" "The content at the URL differs (got: ${got})")"
+    fi
+    confirm "$(t "もう一度確認しますか？（N で中断）" "Check again? (N to abort)")" || return 1
+  done
+}
+
+# リレーの入力（呼び出し元の relays を置き換える）
+_pool_update_relays() {
+  local line host port list=()
+  info "$(t "リレーを 1 行に 1 つ、ホスト:ポート の形で入力してください（例: 203.0.113.10:6000 / relay1.example.com:6000 / [2001:db8::1]:6000）。" "Enter one relay per line as host:port (e.g. 203.0.113.10:6000 / relay1.example.com:6000 / [2001:db8::1]:6000).")"
+  info "$(t "今登録しているリレーもすべて入力し直してください。空行で終了します。" "Re-enter all relays you keep. An empty line finishes.")"
+  while true; do
+    echo -en "  ${FG_WHITE}relay $(( ${#list[@]} + 1 ))：${NC} "
+    read -r line
+    [[ -z "$line" ]] && break
+    if [[ "$line" =~ ^\[([0-9a-fA-F:]+)\]:([0-9]{1,5})$ ]]; then
+      list+=("ipv6|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}")
+    elif [[ "$line" =~ ^([0-9]{1,3}(\.[0-9]{1,3}){3}):([0-9]{1,5})$ ]]; then
+      list+=("ipv4|${BASH_REMATCH[1]}|${BASH_REMATCH[3]}")
+    elif [[ "$line" =~ ^([A-Za-z0-9.-]+\.[A-Za-z]{2,}):([0-9]{1,5})$ && ${#BASH_REMATCH[1]} -le 64 ]]; then
+      list+=("dns|${BASH_REMATCH[1]}|${BASH_REMATCH[2]}")
+    else
+      err "$(t "形式が違います（ホスト:ポート）" "Wrong format (host:port)")"
+    fi
+  done
+  if [[ ${#list[@]} -eq 0 ]]; then
+    warn "$(t "入力がないため、リレーは変更しません。" "No input; relays are unchanged.")"
+    return 0
+  fi
+  relays=("${list[@]}")
+}
+
 _pool_update_trip1() {
-  local pledge="$1" margin="$2" cost="$3" meta_url="$4"
+  local pledge="$1" margin="$2" cost="$3" meta_url="$4" meta_hash="$5"
+  shift 5
+  local r k h p v4 v6 relay_lines=()
+  for r in "$@"; do
+    IFS='|' read -r k h p <<< "$r"
+    case "$k" in
+      ipv4) relay_lines+=("  --pool-relay-ipv4 ${h} --pool-relay-port ${p} \\") ;;
+      ipv6) relay_lines+=("  --pool-relay-ipv6 ${h} --pool-relay-port ${p} \\") ;;
+      both) v4="${h%%,*}"; v6="${h#*,}"
+            relay_lines+=("  --pool-relay-ipv4 ${v4} --pool-relay-ipv6 ${v6} --pool-relay-port ${p} \\") ;;
+      dns)  relay_lines+=("  --single-host-pool-relay ${h} --pool-relay-port ${p} \\") ;;
+      srv)  relay_lines+=("  --multi-host-pool-relay ${h} \\") ;;
+    esac
+  done
 
   section "$(t "TRIP 1: BP → エアギャップ（pool.cert 生成）" "TRIP 1: BP → air-gap (generate pool.cert)")"
 
-  get_params
-
-  local meta_hash=""
-  [[ -f "${NODE_HOME}/poolMetaDataHash.txt" ]] && meta_hash=$(cat "${NODE_HOME}/poolMetaDataHash.txt")
-
-  local relay_ip="${RELAY1_IP:-}"
-  if [[ -z "$relay_ip" ]]; then
-    echo -en "  ${FG_WHITE}$(t "リレーの IP アドレス" "Relay IP address")：${NC} "
-    read -r relay_ip
-  fi
+  # 前回の pool.cert を退避（古い証明書を誤って送る事故を防ぐ）
+  local ts; ts=$(date +%Y%m%d-%H%M%S)
+  [[ -f "${NODE_HOME}/pool.cert" ]] && mv "${NODE_HOME}/pool.cert" "${NODE_HOME}/pool.cert.bk-${ts}"
 
   copyblock "$(t "エアギャップで実行（コピペ用）" "Run on the air-gapped machine (copy-paste)")" \
     "$(t "# cold-keys ロック解除" "# unlock cold-keys")" \
@@ -1541,8 +1996,7 @@ _pool_update_trip1() {
     "  --pool-reward-account-verification-key-file \${NODE_HOME}/stake.vkey \\" \
     "  --pool-owner-stake-verification-key-file \${NODE_HOME}/stake.vkey \\" \
     "  --mainnet \\" \
-    "  --pool-relay-ipv4 ${relay_ip} \\" \
-    "  --pool-relay-port 6000 \\" \
+    "${relay_lines[@]}" \
     "  --metadata-url ${meta_url} \\" \
     "  --metadata-hash ${meta_hash} \\" \
     "  --out-file \${NODE_HOME}/pool.cert" \
@@ -1550,57 +2004,62 @@ _pool_update_trip1() {
     "$(t "# cold-keys 再ロック" "# re-lock cold-keys")" \
     "chmod a-rwx \$HOME/cold-keys"
 
-  echo -e "  $(t "USB 経由でエアギャップへ転送するファイル：" "Files to transfer to the air-gap via USB:")"
-  echo -e "  ${FG_GRAY}  - \${NODE_HOME}/vrf.vkey${NC}"
-  [[ -n "$meta_url" ]] && echo -e "  ${FG_GRAY}  - \${NODE_HOME}/poolMetaData.json${NC}"
-  echo -e "  ${FG_GRAY}  - \${NODE_HOME}/params.json${NC}"
+  echo -e "  $(t "エアギャップの \${NODE_HOME} に必要なファイル（なければ USB で転送）：" "Files needed in \${NODE_HOME} on the air-gap (transfer via USB if missing):")"
+  echo -e "  ${FG_GRAY}  - vrf.vkey${NC}"
+  echo -e "  ${FG_GRAY}  - stake.vkey${NC}"
   echo
+  info "$(t "生成した pool.cert を、BP の ${NODE_HOME}/ にコピーしてください。" "Copy the generated pool.cert to ${NODE_HOME}/ on the BP.")"
 
-  press_enter "$(t "pool.cert を生成して BP に転送したら Enter を押してください" "Press Enter once pool.cert is generated and transferred to the BP")"
+  while true; do
+    press_enter "$(t "pool.cert を BP に置いたら Enter を押してください" "Press Enter once pool.cert is on the BP")"
+    if [[ -s "${NODE_HOME}/pool.cert" ]] && jq -e '.cborHex' "${NODE_HOME}/pool.cert" >/dev/null 2>&1; then
+      ok "$(t "pool.cert を確認しました" "pool.cert found")"
+      return 0
+    fi
+    err "$(t "${NODE_HOME}/pool.cert が見つからないか、中身が正しくありません" "${NODE_HOME}/pool.cert is missing or invalid")"
+    confirm "$(t "もう一度確認しますか？（N で中断）" "Check again? (N to abort)")" || return 1
+  done
 }
 
 _pool_update_trip2() {
   section "$(t "TRIP 2: Tx 作成→エアギャップ（署名）" "TRIP 2: Build tx → air-gap (sign)")"
 
+  reset_tx_files
   info "$(t "tx.raw を作成中です。しばらくお待ちください…" "Building tx.raw, please wait…")"
   info "$(t "（作成後、この tx.raw をエアギャップに貼り付けて署名します）" "(after building, paste this tx.raw on the air-gap and sign it)")"
   local result pay_balance tx_in
   result=$(get_payment_balance)
   pay_balance=$(awk '{print $1}' <<< "${result}")
   tx_in=$(awk '{$1=""; print $0}' <<< "${result}")
+  if [[ -z "${tx_in// /}" || ! "$pay_balance" =~ ^[0-9]+$ || "$pay_balance" -eq 0 ]]; then
+    err "$(t "payment アドレスに利用可能な UTxO がありません。" "No usable UTxO at the payment address.")"
+    press_enter; return
+  fi
 
-  get_params
+  get_params || { err "$(t "プロトコルパラメータを取得できません" "Cannot fetch protocol parameters")"; press_enter; return; }
+  local pay_addr; pay_addr=$(cat "${NODE_HOME}/payment.addr")
 
-  cardano-cli latest transaction build-raw \
-    ${tx_in} \
-    --tx-out "$(cat ${NODE_HOME}/payment.addr)+0" \
-    --certificate-file "${NODE_HOME}/pool.cert" \
-    --invalid-hereafter 0 --fee 0 \
-    --out-file "${NODE_HOME}/tx.draft" 2>/dev/null
-
+  # 署名は payment.skey・node.skey・stake.skey（オーナー）の 3 つ
   local fee
-  fee=$(cardano-cli latest transaction calculate-min-fee \
-    --tx-body-file "${NODE_HOME}/tx.draft" \
-    --protocol-params-file "${NODE_HOME}/params.json" \
-    --tx-in-count "$(count_tx_ins "$tx_in")" --tx-out-count 1 --witness-count 3 \
-    2>/dev/null)
-  fee=$(parse_fee "$fee")
+  fee=$(estimate_fee 3 1 ${tx_in} \
+    --tx-out "${pay_addr}+0" \
+    --certificate-file "${NODE_HOME}/pool.cert") \
+    || { err "$(t "手数料を計算できませんでした" "Could not calculate the fee")"; press_enter; return; }
 
   local change=$(( pay_balance - fee ))
   local ttl; ttl=$(get_ttl)
 
-  cardano-cli latest transaction build-raw \
-    ${tx_in} \
-    --tx-out "$(cat ${NODE_HOME}/payment.addr)+${change}" \
+  build_tx_raw ${tx_in} \
+    --tx-out "${pay_addr}+${change}" \
     --certificate-file "${NODE_HOME}/pool.cert" \
-    --invalid-hereafter ${ttl} --fee ${fee} \
-    --out-file "${NODE_HOME}/tx.raw" 2>/dev/null
+    --invalid-hereafter ${ttl} --fee ${fee} || { press_enter; return; }
 
   ok "$(t "tx.raw を生成しました" "Built tx.raw")"
   show_txraw
-  show_airgap_sign_node "tx.raw" "tx.signed"
+  show_airgap_sign_pool "tx.raw" "tx.signed"
   if tx_submit "tx.signed"; then
     ok "$(t "プール情報を更新しました" "Pool info updated")"
+    info "$(t "新しい設定は次のエポック境界で切り替わります（報酬計算への反映はその後）。" "The new settings switch over at the next epoch boundary (reward calculation follows after that).")"
   else
     err "$(t "プール情報は更新されていません（送信に失敗）。上記エラーを確認してください。" "Pool info was NOT updated (submission failed). Check the error above.")"
   fi
@@ -1720,7 +2179,7 @@ menu_drep_delegate() {
     --protocol-params-file "${NODE_HOME}/params.json" \
     --tx-in-count "$(count_tx_ins "$tx_in")" --tx-out-count 1 --witness-count 2 \
     2>/dev/null)
-  fee=$(parse_fee "$fee")
+  fee=$(parse_fee "$fee") || { err "$(t "手数料を計算できませんでした" "Could not calculate the fee")"; press_enter; return; }
 
   local change=$(( pay_balance - fee ))
   local ttl; ttl=$(get_ttl)
@@ -1775,7 +2234,8 @@ menu_governance_vote() {
       .proposalProcedure.govAction.tag == "HardForkInitiation" or
       .proposalProcedure.govAction.tag == "ParameterChange" or
       .proposalProcedure.govAction.tag == "NoConfidence" or
-      .proposalProcedure.govAction.tag == "UpdateCommittee"
+      .proposalProcedure.govAction.tag == "UpdateCommittee" or
+      .proposalProcedure.govAction.tag == "InfoAction"
     ) |
     "\(.actionId.txId)|\(.actionId.govActionIx)|\(.proposalProcedure.govAction.tag)|\(.proposalProcedure.anchor.url // "")|\(.proposalProcedure.anchor.dataHash // "")"
   ' 2>/dev/null || echo "")
@@ -1822,6 +2282,10 @@ menu_governance_vote() {
       action_id="$raw_input"
       action_index="0"
       warn "$(t "インデックス指定がないため #0 とみなします。" "No index given; assuming #0.")"
+    fi
+    if [[ ! "$action_id" =~ ^[0-9a-f]{64}$ || ! "$action_index" =~ ^[0-9]+$ ]]; then
+      err "$(t "Action ID の形式が違います（64 桁の16進数 #番号）" "Invalid action ID (64 hex characters #index)")"
+      press_enter; return
     fi
   elif [[ $choice -lt ${#action_ids[@]} ]]; then
     action_id="${action_ids[$choice]}"
@@ -1962,7 +2426,7 @@ menu_governance_vote() {
     --protocol-params-file "${NODE_HOME}/params.json" \
     --tx-in-count "$(count_tx_ins "$tx_in")" --tx-out-count 1 --witness-count 2 \
     2>/dev/null)
-  fee=$(parse_fee "$fee")
+  fee=$(parse_fee "$fee") || { err "$(t "手数料を計算できませんでした" "Could not calculate the fee")"; press_enter; return; }
 
   local change=$(( pay_balance - fee ))
   local ttl; ttl=$(get_ttl)

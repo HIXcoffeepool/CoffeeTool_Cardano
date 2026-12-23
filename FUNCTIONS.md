@@ -256,41 +256,20 @@ menu_select() {
                │     │     └─ ❌ 異常／応答なし → バックアップを保持
                │
                ├─ [4] プール情報を更新する（統合フロー）
-               │     ├─ 現在のプール設定を表示
-               │     │     ├─ pledge   : XX,XXX ADA
-               │     │     ├─ margin   : X.X %
-               │     │     ├─ cost     : XXX ADA
-               │     │     ├─ metadata : https://...
-               │     │     └─ extended : https://...（未設定の場合は表示なし）
-               │     │
-               │     ├─ 変更する項目を選択（変更しない項目は現在値を引き継ぎ）
-               │     │     ├─ [ ] pledge（ADA で入力 → lovelace に自動変換）
-               │     │     ├─ [ ] margin（% で入力 → 小数に自動変換　例: 3.0 → 0.03）
-               │     │     ├─ [ ] cost（ADA で入力 → lovelace に自動変換）
-               │     │     ├─ [ ] metadata（name / description / ticker / homepage）
-               │     │     └─ [ ] extended metadata URL
-               │     │
-               │     ├─ 入力値の単位ガイド表示
-               │     │     ├─ pledge / cost : 「ADA で入力してください（例: 10000）」
-               │     │     └─ margin        : 「% で入力してください（例: 3.0 = 3.0%）」
-               │     │
-               │     ├─ poolMetaData.json 生成＋ハッシュ自動計算（metadata 変更時）
-               │     ├─ ⚠️  poolMetaData.json をアップロードしてください（metadata 変更時・手動）
-               │     │
-               │     ├─ ── 確認画面 ──────────────────────────────
-               │     │     ├─ pledge   : XX,XXX ADA（XXXXXXXX lovelace）
-               │     │     ├─ margin   : X.X %（0.0X）
-               │     │     ├─ cost     : XXX ADA（XXXXXX lovelace）
-               │     │     ├─ name     : xxxxxxxxxx
-               │     │     ├─ ticker   : XXXXX
-               │     │     ├─ desc     : xxxxxxxxxx
-               │     │     ├─ homepage : https://...
-               │     │     ├─ metadata : https://...（hash: xxxxxxxx）
-               │     │     └─ extended : https://...
-               │     │
-               │     ├─ この内容で pool.cert を生成しますか？ [y/N]
-               │     │     └─ y → pool.cert 生成 → Tx 作成 → エアギャップ（node.skey + payment.skey）→ 送信
-               │     │
+               │     ├─ 現在の登録内容を Koios から取得・表示（pledge / margin / cost / メタデータ URL・ハッシュ / リレー全件）
+               │     ├─ 引き継ぎ確認（違えば中断）
+               │     │     ├─ stake.addr がオーナーに含まれている（オーナー 1 人のみ対応）
+               │     │     └─ 報酬アドレス = stake.addr
+               │     ├─ 変更する項目を選択（選ばない項目・空欄の項目は今の値を引き継ぐ）
+               │     │     ├─ 1: pledge（ADA。数字以外は再入力）
+               │     │     ├─ 2: margin（%。0〜100）
+               │     │     ├─ 3: cost（ADA。minPoolCost 以上）
+               │     │     ├─ 4: metadata（name ≤50 / ticker 英大文字・数字 3〜5 / desc ≤255 / homepage ≤64 / URL ≤64 バイト）
+               │     │     │     └─ poolMetaData.json 生成 → アップロード → URL の中身のハッシュを照合
+               │     │     └─ 5: リレー（ホスト:ポートを 1 行ずつ。全件入力し直し）
+               │     ├─ 確認画面 → この内容で pool.cert を生成しますか？ [y/N]
+               │     ├─ TRIP 1: 旧 pool.cert を退避 → エアギャップ用コマンド（リレー全件入り）→ pool.cert を BP に置く → 中身を確認
+               │     ├─ TRIP 2: tx.raw 作成（失敗時は停止）→ エアギャップで payment.skey + node.skey + stake.skey で署名 → 送信
                │     └─ [b] 戻る
                │
                ├─ [5] DRep へ委任をする（サブメニューなし）
@@ -596,47 +575,44 @@ menu_select() {
 ### [1] 現在のブロック生成状態（ヘルスチェック）
 
 ```
-[ctool]        各種ファイル・証明書・KES状態を一括チェック
+[ctool]        ノード・ファイル・KES・VRF・誓約を一括チェック
 
-               ┌──── ブロック生成 ヘルスチェック ─────────┐
-               │                                         │
-               │  ノード起動状態                         │
-               │  ✅ cardano-node 起動中（PID: 12345）   │
-               │                                         │
-               │  必須ファイル                           │
-               │  ✅ kes.skey        存在               │
-               │  ✅ kes.vkey        存在               │
-               │  ✅ vrf.skey        存在               │
-               │  ✅ vrf.vkey        存在               │
-               │  ✅ node.cert       存在               │
-               │                                         │
-               │  KES 証明書の状態                       │
-               │  ✅ opcert カウンター : 正常            │
-               │  ✅ KES 残日数       : 23日             │
-               │  ✅ KES 更新回数     : 3 / 62          │
-               │                                         │
-               │  VRF キー照合                           │
-               │  ✅ vrf.vkey ハッシュ : 一致            │
-               │                                         │
-               │  総合判定                               │
-               │  ✅ ブロック生成可能な状態です            │
-               └─────────────────────────────────────────┘
+               ── ノード起動状態 ──
+               ✅ cardano-node 起動中（PID: 12345）
+               ✅ BP として起動（KES・VRF・証明書を指定）     ← プロセスの起動引数で確認
+               ✅ 同期 : 100.00 %
 
-               ❌ が表示された場合の例：
-               ┌──── ブロック生成 ヘルスチェック ─────────┐
-               │  ❌ node.cert       見つかりません      │
-               │  ❌ KES 残日数      : 0日（期限切れ）   │
-               │                                         │
-               │  総合判定                               │
-               │  ❌ ブロック生成できない状態です          │
-               │     → [3] KES の更新をする を実行してください │
-               └─────────────────────────────────────────┘
+               ── 必須ファイル ──
+               ✅ kes.skey / kes.vkey / vrf.skey / vrf.vkey / node.cert
+
+               ── KES 証明書の状態 ──
+               ✅ KES 残日数 : 約23日（残り15期）              ← 14日未満は ⚠️
+               ✅ opcert カウンター（証明書｜チェーン） : 4 | 3
+               ✅ node.cert と kes.vkey の組み合わせ : 一致
+               （ノード起動後に node.cert / kes.skey が更新されていれば ❌ 再起動が必要）
+
+               ── VRF キー照合 ──
+               ✅ vrf.skey と vrf.vkey : 一致
+               ✅ vrf.vkey とチェーン上の登録値 : 一致（node）
+
+               ── 誓約・委任 ──
+               ✅ 誓約 : 達成（オーナー保有 X / 誓約 Y ADA）
+               ✅ stake.addr の委任先 : 自分のプール
+               （引退予定があれば ❌）
+
+               ── 総合判定 ──
+               ✅ ブロック生成可能な状態です
+               （❌ がある場合：「問題があります。上の ❌ の項目を確認してください」。KES 関連なら [3] を案内）
 
 [確認]         確認したら Enter でメニューに戻る
 ```
 
-> `cardano-cli latest query kes-period-info` および各ファイルの存在確認で判定。
-> エラー項目には対応メニューへの案内も表示。
+> 判定の根拠：
+> - opcert カウンター：証明書の番号（OnDisk）がチェーン上の値（NodeState）と同じか +1 のときだけ正常（ブロック未生成のプールは判定しない）。
+> - 開始 KES 期が現在の期より先の証明書は無効。
+> - node.cert の cborHex（`8284 5820 <KES 公開鍵>…`）と kes.vkey を照合。vrf.skey の後半 32 バイトと vrf.vkey を照合。
+> - VRF の登録値は `query pool-state`（取れなければ Koios）、`node key-hash-VRF` で計算した値と比較。
+> - 誓約は payment.addr の残高 + 報酬残高（現時点）と比較。オーナーが自分のプールに委任していないと誓約に数えられない。
 
 ---
 
@@ -670,160 +646,47 @@ menu_select() {
 ## プール情報更新フロー詳細（ユーザー操作含む）
 
 > pool.cert の生成にはエアギャップ側の `node.vkey` が必要なため、USB の往来が2往復になります。
+> ctool は stake.vkey をオーナー兼報酬アカウントとして証明書を作るため、今の登録と違う場合（オーナーが別・複数、報酬アドレスが別）は中断します。
 
 ```
-[ctool]        現在のプール設定を Koios API + ローカルファイルから取得・表示
+[ctool]        現在の登録内容を Koios から取得・表示
+               pledge / margin / cost / name / ticker / desc / homepage
+               metadata URL・hash
+               relay 1 : 203.0.113.1:6000 (ipv4)        ← 登録中のリレーを全件表示
+               relay 2 : relay2.example.com:6000 (dns)
 
-               ┌──── 現在のプール設定 ────────────────────┐
-               │  pledge   : 10,000 ADA                  │
-               │  margin   : 3.0 %                       │
-               │  cost     : 170 ADA                     │
-               │  name     : Sample Pool                  │
-               │  ticker   : SAMPL                       │
-               │  desc     : example.com...            │
-               │  homepage : https://example.com       │
-               │  metadata : https://...                 │
-               │  extended : https://...                 │
-               └─────────────────────────────────────────┘
+               変更する番号（複数可）: 1 pledge  2 margin  3 cost  4 metadata  5 リレー
 
-               変更する項目を選択してください（スペースで複数選択・Enter で確定）：
+[ユーザー]     値を入力（空欄なら今の値のまま。不正な値は再入力）
 
-               ┌─────────────────────────────────────────┐
-               │  [ ] pledge                             │
-               │  [ ] margin                             │
-               │  [ ] cost                              │
-               │  [ ] name / description / ticker / homepage │
-               │  [ ] extended metadata URL              │
-               │  [b] 戻る                               │
-               └─────────────────────────────────────────┘
+[ctool]        metadata 変更時：poolMetaData.json 生成 → ハッシュ計算
+[BP手動]       poolMetaData.json を URL にアップロード → Enter
+[ctool]        URL から取得した中身のハッシュを照合（違えば再確認／中断）
 
-[ユーザー]     変更項目を選択・値を入力
-               （pledge / cost : ADA で入力　margin : % で入力）
+               ── 確認画面（変更後の全項目・リレー全件・owner / reward = stake.addr）──
+               この内容で pool.cert を生成しますか？ [y/N]
 
-[ctool]        metadata 変更時：poolMetaData.json を生成
-               metadata 変更時：ハッシュを自動計算
+━━ TRIP 1: BP → エアギャップ（pool.cert 生成）━━━━━━━━━━
 
-               ── 確認画面 ──
+[ctool]        BP の古い pool.cert を pool.cert.bk-日時 に退避
+               エアギャップ用コマンドを表示（実数値・リレー全件入り）
+                 --pool-relay-ipv4 … --pool-relay-port …       （IPv4）
+                 --pool-relay-ipv6 … --pool-relay-port …       （IPv6）
+                 --single-host-pool-relay … --pool-relay-port …（DNS）
+                 --multi-host-pool-relay …                     （SRV）
+                 --metadata-url … --metadata-hash …
+[エアギャップ手動] 実行（vrf.vkey / stake.vkey が必要）→ pool.cert を BP の $NODE_HOME へ
+[ctool]        pool.cert があり中身が正しいか確認（なければ再確認／中断）
 
-               ┌──── 変更後の設定（確認）────────────────┐
-               │  pledge   : 10,000 ADA（10000000000 lovelace）│
-               │  margin   : 3.0 %（0.03）               │
-               │  cost     : 170 ADA（170000000 lovelace）│
-               │  name     : Sample Pool                  │
-               │  ticker   : SAMPL                       │
-               │  desc     : example.com...            │
-               │  homepage : https://example.com       │
-               │  metadata : https://...（hash: xxxx）   │
-               │  extended : https://...                 │
-               └─────────────────────────────────────────┘
-               この内容で進めますか？ [y/N]
+━━ TRIP 2: tx 作成 → エアギャップ署名 → 送信 ━━━━━━━━━━━━
 
-[ユーザー]     y を入力
-
-━━ TRIP 1: BP → エアギャップ ━━━━━━━━━━━━━━━━━━━━
-
-[ctool]        エアギャップで実行するコマンドを表示（値を埋め込み済み）
-
-               ┌──── BP で実行（USB へコピー）───────────┐
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp $NODE_HOME/vrf.vkey /mnt/           │
-               │  cp $NODE_HOME/poolMetaData.json /mnt/  │
-               │  cp $NODE_HOME/poolMetaDataHash.txt /mnt/│
-               │  cp $NODE_HOME/params.json /mnt/        │
-               │  sudo umount /mnt                       │
-               └─────────────────────────────────────────┘
-               ┌──── エアギャップで実行（コピペ用）──────┐
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp /mnt/vrf.vkey $NODE_HOME/           │
-               │  cp /mnt/poolMetaData.json $NODE_HOME/  │
-               │  cp /mnt/poolMetaDataHash.txt $NODE_HOME/│
-               │  cp /mnt/params.json $NODE_HOME/        │
-               │  sudo umount /mnt                       │
-               │                                         │
-               │  # cold-keys ロック解除                  │
-               │  chmod u+rwx $HOME/cold-keys            │
-               │                                         │
-               │  cardano-cli latest stake-pool \        │
-               │    registration-certificate \           │
-               │    --cold-verification-key-file \       │
-               │      $HOME/cold-keys/node.vkey \        │
-               │    --vrf-verification-key-file \        │
-               │      $NODE_HOME/vrf.vkey \              │
-               │    --pool-pledge 10000000000 \          │  ← 実数値
-               │    --pool-cost 170000000 \              │  ← 実数値
-               │    --pool-margin 0.03 \                 │  ← 実数値
-               │    --pool-reward-account-verification-  │
-               │      key-file $NODE_HOME/stake.vkey \   │
-               │    --pool-owner-stake-verification-     │
-               │      key-file $NODE_HOME/stake.vkey \   │
-               │    --mainnet \                          │
-               │    --pool-relay-ipv4 YOUR_RELAY_IP \    │
-               │    --pool-relay-port 6000 \             │
-               │    --metadata-url https://... \         │  ← 実URL
-               │    --metadata-hash xxxxxxxxxxxx \       │  ← 実ハッシュ値
-               │    --out-file $NODE_HOME/pool.cert      │
-               │                                         │
-               │  # cold-keys 再ロック                    │
-               │  chmod a-rwx $HOME/cold-keys            │
-               │                                         │
-               │  # pool.cert を USB にコピー             │
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp $NODE_HOME/pool.cert /mnt/          │
-               │  sudo umount /mnt                       │
-               └─────────────────────────────────────────┘
-
-[BP手動]       USB にファイルをコピー → エアギャップへ
-
-[エアギャップ手動] コマンドをコピペ実行 → pool.cert を USB にコピー → BP へ
-
-[BP手動]       USB から pool.cert をコピー
-
-[確認]         転送完了したら Enter
-
-━━ TRIP 2: BP → エアギャップ（署名）━━━━━━━━━━━━━
-
-[ctool]        tx.raw を生成（BP・自動）
-               tx.raw の内容を表示（コピペ範囲付き）
-
-               ┌──── エアギャップで実行（コピペ用）──────┐
-               │  # USB 転送（BP → エアギャップ）         │
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp $NODE_HOME/tx.raw /mnt/             │
-               │  sudo umount /mnt                       │
-               │                                         │
-               │  # エアギャップ側                        │
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp /mnt/tx.raw $NODE_HOME/             │
-               │  sudo umount /mnt                       │
-               │                                         │
-               │  chmod u+rwx $HOME/cold-keys            │
-               │                                         │
-               │  cardano-cli conway transaction sign \  │
-               │    --tx-body-file tx.raw \              │
-               │    --signing-key-file \                 │
-               │      $HOME/cold-keys/node.skey \        │
-               │    --signing-key-file \                 │
-               │      $HOME/cold-keys/payment.skey \     │
-               │    --mainnet \                          │
-               │    --out-file tx.signed                 │
-               │                                         │
-               │  chmod a-rwx $HOME/cold-keys            │
-               │                                         │
-               │  sudo mount /dev/sdb1 /mnt              │
-               │  cp $NODE_HOME/tx.signed /mnt/          │
-               │  sudo umount /mnt                       │
-               └─────────────────────────────────────────┘
-
-[BP手動]       USB に tx.raw をコピー → エアギャップへ
-
-[エアギャップ手動] コマンドをコピペ実行 → tx.signed を USB にコピー → BP へ
-
-[BP手動]       USB から tx.signed をコピー
-
-[確認]         転送完了したら Enter
-
-[ctool]        トランザクションを送信
-               ✅ 送信完了
+[ctool]        前回の tx ファイルを削除 → 手数料見積り（witness 3）→ tx.raw 作成（失敗時は停止）
+               エアギャップ用の署名コマンドを表示
+                 --signing-key-file payment.skey
+                 --signing-key-file node.skey
+                 --signing-key-file stake.skey        ← オーナーの署名も必要
+[ctool]        署名済み tx を取り込み → 送信
+               ✅ プール情報を更新しました（次のエポック境界で切り替わる）
 ```
 
 ---
@@ -938,6 +801,8 @@ menu_select() {
 ```
 [ctool]        $NODE_HOME/governance/ を作成（mkdir -p）
                オンチェーンから SPO 投票可能なガバナンスアクションを取得
+               （HardForkInitiation / ParameterChange / NoConfidence / UpdateCommittee / InfoAction）
+               手入力の Action ID は「64 桁の16進数 #番号」の形式を確認
                （cardano-cli conway query gov-state）
 
                ┌──── SPO 投票可能なガバナンスアクション ──┐
